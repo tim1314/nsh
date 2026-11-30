@@ -85,6 +85,8 @@ struct Area {
     controllers: [gtk::EventController; 2],
     /// The selected text last reported to its `onSelectionChange`.
     reported: String,
+    /// The ends last reported with it (`SelectionModel::ends`).
+    reported_ends: Option<[(u64, u32); 2]>,
 }
 
 /// The mouse pressed in an area.
@@ -145,6 +147,10 @@ impl SelectionTexts for Texts {
 
     fn copied(&self, i: usize, range: std::ops::Range<u32>) -> String {
         self.items[i].text.copied_text(range)
+    }
+
+    fn attributed(&self, i: usize) -> Option<&AttributedText> {
+        Some(&self.items[i].text)
     }
 
     fn frame(&self, i: usize) -> Bounds<Points> {
@@ -415,6 +421,7 @@ impl Area {
             dirty: true,
             controllers: [keys.upcast(), focus.upcast()],
             reported: String::new(),
+            reported_ends: None,
         }
     }
 
@@ -717,21 +724,34 @@ fn key_in(surface: &Rc<Surface>, id: NodeId, key: gdk::Key, modifiers: gdk::Modi
 
 /// The selected text of area `id`, as a copy gives it.
 fn selected_text(surface: &Surface, id: NodeId) -> Option<(NshView, String)> {
+    selected(surface, id, false).map(|(area, text, _)| (area, text))
+}
+
+/// The selected text of area `id` and, with `html`, its HTML
+/// (`SelectionModel::html`: with bold, italic or links).
+fn selected(
+    surface: &Surface,
+    id: NodeId,
+    html: bool,
+) -> Option<(NshView, String, Option<String>)> {
     let area = view_of(surface, id)?;
     let texts = collect(&area);
-    let text = {
+    let (text, html) = {
         let areas = surface.selection.areas.borrow();
         let model = &areas.get(&id)?.model;
         if model.is_empty() {
             return None;
         }
-        model.text(&texts)
+        (
+            model.text(&texts),
+            html.then(|| model.html(&texts)).flatten(),
+        )
     };
     // A selection of hidden characters only copies nothing.
     if text.is_empty() {
         return None;
     }
-    Some((area, text))
+    Some((area, text, html))
 }
 
 /// Whether selectable view `area` has a selection to copy.
@@ -741,8 +761,11 @@ pub(crate) fn has_selection(surface: &Surface, area: &NshView) -> bool {
 
 /// Copies area `id`'s selection to the clipboard.
 fn copy(surface: &Rc<Surface>, id: NodeId) {
-    if let Some((area, text)) = selected_text(surface, id) {
-        area.clipboard().set_text(&text);
+    match selected(surface, id, true) {
+        // Bold, italic and links are kept in a rich text editor.
+        Some((_, text, Some(html))) => crate::system::set_clipboard_html(&text, &html),
+        Some((area, text, None)) => area.clipboard().set_text(&text),
+        None => {}
     }
 }
 
@@ -761,6 +784,28 @@ fn select_all(surface: &Rc<Surface>, id: NodeId) {
     if changed {
         apply(surface, id, &area, &texts);
     }
+}
+
+/// `ref.selectAll()` on `view` (`Command::SelectAll`): selects every text
+/// of the selectable view `view` is or is inside, as Ctrl+A does, and
+/// clears the other areas' selections as a press there would.
+pub(crate) fn select_in(surface: &Rc<Surface>, view: &NshView) {
+    let Some(area) = area_of(view) else {
+        return;
+    };
+    let id = area.id();
+    let others: Vec<NodeId> = surface
+        .selection
+        .areas
+        .borrow()
+        .iter()
+        .filter(|&(&other, a)| other != id && !a.model.is_empty())
+        .map(|(&other, _)| other)
+        .collect();
+    for other in others {
+        clear(surface, other);
+    }
+    select_all(surface, id);
 }
 
 /// `ref.clearSelection()` on `view` (`Command::ClearSelection`): clears
@@ -850,34 +895,40 @@ fn apply(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
     report(surface, id, area, texts);
 }
 
-/// Reports area `id`'s selected text to its `onSelectionChange` when it
-/// changed (no borrows held: the handler may run a batch).
+/// Reports area `id`'s selected text and its ends to its
+/// `onSelectionChange` when they changed (no borrows held: the handler may run a batch).
 fn report(surface: &Surface, id: NodeId, area: &NshView, texts: &Texts) {
     if !area.state().events.contains(EventKind::SelectionChange) {
         return;
     }
-    let (text, start) = {
+    let (text, start, ends) = {
         let mut areas = surface.selection.areas.borrow_mut();
         let Some(a) = areas.get_mut(&id) else { return };
-        let (text, start) = if a.model.is_empty() {
-            (String::new(), 0)
+        let (text, start, ends) = if a.model.is_empty() {
+            (String::new(), 0, None)
         } else {
-            (a.model.text(texts), a.model.start_offset(texts))
+            (
+                a.model.text(texts),
+                a.model.start_offset(texts),
+                a.model.ends(texts),
+            )
         };
-        if text == a.reported {
+        if text == a.reported && ends == a.reported_ends {
             return;
         }
         a.reported.clone_from(&text);
-        (text, start)
+        a.reported_ends = ends;
+        (text, start, ends)
     };
-    surface.event(
-        id,
-        EventKind::SelectionChange,
-        EventPayload::Map(vec![
-            ("text", PayloadValue::Str(text)),
-            ("start", PayloadValue::Number(f64::from(start))),
-        ]),
-    );
+    let mut fields = vec![
+        ("text", PayloadValue::Str(text)),
+        ("start", PayloadValue::Number(f64::from(start))),
+    ];
+    // The core places them in list items.
+    if let Some(ends) = ends {
+        fields.extend(nsh_core::selection::end_fields(ends));
+    }
+    surface.event(id, EventKind::SelectionChange, EventPayload::Map(fields));
 }
 
 /// Takes the highlight off the texts of `old` that are not in `keep`.

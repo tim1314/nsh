@@ -13,7 +13,9 @@ use std::{
 };
 
 use nsh_core::{
+    EventPayload, PayloadValue,
     keymap::{Modifiers, When},
+    platform::Os,
     prelude::*,
 };
 use serde_json::Value;
@@ -21,7 +23,7 @@ use unicode_segmentation::UnicodeSegmentation;
 
 use super::{
     RichEditorChange, RichEditorEvent, RichEditorFile, RichEditorPastedFiles, RichEditorProps,
-    RichEditorSelection,
+    RichEditorSelection, RichEditorUnreadFile,
     geometry::{DOC, Geometry, Hit, slot_id},
     keys::{self, Move, Unit},
     node_view::{NodeView, NodeViewEvent},
@@ -45,12 +47,16 @@ use crate::{
         tables::{CellSelection, cell_around, is_table, table_role},
         transform::drop_point,
     },
-    sink_text::{sink_edit, utf16_to_byte},
+    sink_text::{common_prefix, exact_deletion, sink_edit, utf16_to_byte},
 };
 
 /// The sink is emptied once it holds this many bytes (and no composition
 /// is in progress).
 const SINK_LIMIT: usize = 256;
+
+/// How much of the text before the caret the sink holds on iOS, at most
+/// (bytes, [`Rv::sink_context`]).
+const SINK_CONTEXT: usize = 128;
 
 /// How long a forward move of the sink's own caret waits for the text it
 /// may belong to (`sink_selection`).
@@ -173,6 +179,7 @@ struct Sink {
     /// The sink's own caret as the platform last reported it (UTF-16), to
     /// be read against the text it belongs to (`follow_sink_caret`).
     reported: Option<u32>,
+    /// The text the platform last reported, once the sink was set since.
     emptied: Option<String>,
     composing: bool,
     /// The composition whose commit is still to come (its id).
@@ -180,6 +187,41 @@ struct Sink {
     /// The sink's text last reported while composing, taken when the
     /// composition ends.
     held: Option<String>,
+    /// The sink's edit is being applied on iOS: the keys it makes leave the
+    /// sink as the platform holds it, checked once they ran.
+    editing: bool,
+    /// The range of its text (UTF-16) the platform said it is about to
+    /// delete, read with the text it reports next (`sink_edited`): iOS
+    /// says where each deletion is, which the text after it cannot (a
+    /// deletion in "hello" reads "helo" whichever "l" went).
+    deletion: Option<(usize, usize)>,
+}
+
+impl Sink {
+    /// Whether the text before the place the editor's caret stands for ends
+    /// with `context`, and is empty when that is.
+    fn holds(&self, context: &str) -> bool {
+        let before = &self.text[..self.caret.unwrap_or(self.text.len())];
+        before.ends_with(context) && (before.is_empty() || !context.is_empty())
+    }
+}
+
+/// Whether the sink holds the text before the caret ([`Rv::sink_context`])
+/// rather than nothing: UIKit's keyboard repeats a held Delete (and speeds
+/// up to words) only over text it sees before the input's caret; in an
+/// empty input it deletes once. On macOS, input methods that put a space
+/// between Chinese and Latin text read the character before the caret
+/// from it.
+fn sink_holds_context() -> bool {
+    matches!(os(), Os::Ios | Os::MacOs)
+}
+
+/// How much of the text before the caret the sink holds ([`SINK_CONTEXT`]):
+/// on macOS a character or two, what an input method reads, and no more:
+/// the sink is a point wide, so each character it holds is a line of it,
+/// and the candidates open where its text ends.
+fn sink_context_limit() -> usize {
+    if os() == Os::MacOs { 8 } else { SINK_CONTEXT }
 }
 
 /// The view's controller. Cloned into the closures that need it.
@@ -946,35 +988,69 @@ impl Rv {
     /// Applies the sink's `text`: what was deleted and typed since, at the
     /// place in it the editor's caret stands for.
     fn sink_edited(&self, text: &str) {
-        let (edit, composed) = {
+        let holds_context = sink_holds_context();
+        let (edit, composed, astray) = {
             let mut sink = self.sink.borrow_mut();
-            let (base, caret) = match sink.emptied.take() {
-                // The platform dropped the empty value: the text still extends
-                // what it held. A text equal to what it held was typed again
-                // into the emptied sink: platforms report each edit, so an
-                // edit to the text the platform kept would show. Linux reports
-                // the edits made before it is idle as one: there, the text
-                // deleted and typed again before the empty value arrives reads
-                // the same, and is inserted a second time.
-                Some(old) if text != old && text.starts_with(old.as_str()) => {
-                    let len = old.len();
-                    (old, len)
-                }
-                Some(_) => (String::new(), 0),
-                None => {
-                    let caret = sink.caret.take();
-                    let old = std::mem::take(&mut sink.text);
-                    let caret = caret.unwrap_or(old.len());
-                    (old, caret)
-                }
-            };
-            let edit = sink_edit(&base, caret, text);
-            sink.reported = None;
-            sink.text = text.to_owned();
-            sink.caret = (edit.caret < text.len()).then_some(edit.caret);
-            (edit, sink.composition.is_some())
+            // What the sink was set to when emptied: nothing, or on iOS the
+            // text before the caret.
+            let set = std::mem::take(&mut sink.text);
+            // Where the editor's caret stands in what was set: the end,
+            // unless the platform moved the sink's own caret since
+            // (`follow_sink_caret`, the keyboard's trackpad).
+            let set_caret = sink.caret.take().unwrap_or(set.len());
+            let emptied = sink.emptied.take();
+            // A deletion the platform said it makes, where it makes it: read
+            // against the text it held, the value set or, when it dropped
+            // that, the text it last reported.
+            let exact = sink.deletion.take().and_then(|range| {
+                exact_deletion(&set, set_caret, range, text).or_else(|| {
+                    let old = emptied.as_deref()?;
+                    exact_deletion(old, old.len(), range, text)
+                })
+            });
+            if let Some((edit, aligned)) = exact {
+                sink.reported = None;
+                sink.text = text.to_owned();
+                sink.caret = (edit.caret < text.len()).then_some(edit.caret);
+                sink.editing = holds_context;
+                (edit, sink.composition.is_some(), !aligned)
+            } else {
+                let (base, caret) = match emptied {
+                    // The platform dropped the value set: the text still extends
+                    // what it last reported, at least as far as it extends the
+                    // value set (read against the value set, the edit would have
+                    // typed again the text the platform held). A text equal to
+                    // what it held was typed again into the emptied sink:
+                    // platforms report each edit, so an edit to the text the
+                    // platform kept would show. Linux reports the edits made
+                    // before it is idle as one: there, the text deleted and typed
+                    // again before the empty value arrives reads the same, and is
+                    // inserted a second time.
+                    Some(old)
+                        if text != old
+                            && text.starts_with(old.as_str())
+                            && old.len() >= common_prefix(&set, text) =>
+                    {
+                        let len = old.len();
+                        (old, len)
+                    }
+                    Some(_) | None => (set, set_caret),
+                };
+                let edit = sink_edit(&base, caret, text);
+                sink.reported = None;
+                sink.text = text.to_owned();
+                sink.caret = (edit.caret < text.len()).then_some(edit.caret);
+                sink.editing = holds_context;
+                (edit, sink.composition.is_some(), false)
+            }
         };
         self.sink_value.set(text.to_owned());
+        // Reported here, not in `text_input`: a soft keyboard's text reaches
+        // the editor only through the sink, and `text_input` also takes the
+        // app's own `insertText`, which is not the user typing.
+        if !edit.inserted.is_empty() && !self.editable() {
+            self.cx.emit(RichEditorEvent::ReadonlyInput);
+        }
         for _ in 0..edit.backspaces {
             self.key(&KeyEvent::new("Backspace"));
         }
@@ -990,13 +1066,22 @@ impl Rv {
                 self.key(&KeyEvent::new("Enter"));
             }
         }
-        {
+        let context = self.sink_context();
+        let refill = {
             let mut sink = self.sink.borrow_mut();
+            sink.editing = false;
             if !sink.composing {
                 sink.composition = None;
             }
-        }
-        if self.sink.borrow().text.len() > SINK_LIMIT {
+            // On iOS the platform's text stays while it still ends with the
+            // caret's (setting it again would stop a held Delete), unless the
+            // edit went elsewhere (an input rule, a new block).
+            // A deletion the platform made away from the editor's caret
+            // (the two had parted) was made at the caret, where it shows:
+            // the sink no longer holds what is before it.
+            astray || sink.text.len() > SINK_LIMIT || holds_context && !sink.holds(&context)
+        };
+        if refill {
             self.empty_sink();
         }
     }
@@ -1109,17 +1194,52 @@ impl Rv {
         sink.caret = (to < sink.text.len()).then_some(to);
     }
 
-    /// Empties the sink, unless an input method is composing there.
+    /// Empties the sink, unless an input method is composing there or its
+    /// edit is being applied; on iOS, sets it to the text before the caret
+    /// ([`Self::sink_context`]).
     fn empty_sink(&self) {
+        let context = self.sink_context();
         let mut sink = self.sink.borrow_mut();
-        if sink.composing || sink.text.is_empty() {
+        if sink.composing || sink.editing || sink.text == context {
             return;
         }
         sink.caret = None;
         sink.reported = None;
-        sink.emptied = Some(std::mem::take(&mut sink.text));
+        let held = std::mem::replace(&mut sink.text, context.clone());
+        // Kept until the platform's next report: the text it last reported,
+        // which it still holds if it drops the values set since (an edit
+        // made before they arrived), not a value set and replaced since.
+        sink.emptied.get_or_insert(held);
         drop(sink);
-        self.sink_value.set(String::new());
+        self.sink_value.set(context);
+    }
+
+    /// The text the sink holds for the caret on iOS ([`sink_holds_context`]):
+    /// its textblock's before it, the last [`SINK_CONTEXT`] bytes. Empty for
+    /// a range, a node selection or a gap cursor, and on other platforms.
+    fn sink_context(&self) -> String {
+        if !sink_holds_context() {
+            return String::new();
+        }
+        let state = self.session.state();
+        let selection = state.selection();
+        if selection.as_text().is_none() || !selection.empty() {
+            return String::new();
+        }
+        let head = selection.head();
+        let Ok(at) = state.doc().resolve(head) else {
+            return String::new();
+        };
+        if !at.parent().inline_content() {
+            return String::new();
+        }
+        let line = inline_text(at.parent());
+        let before = utf16_slice(&line, 0, head - at.start(at.depth));
+        let mut cut = before.len().saturating_sub(sink_context_limit());
+        while !before.is_char_boundary(cut) {
+            cut += 1;
+        }
+        before[cut..].to_owned()
     }
 
     /// An input method's composition started, changed or ended: its text
@@ -1151,11 +1271,48 @@ impl Rv {
     }
 
     /// A key the sink reports itself (soft keyboards: Backspace in an
-    /// empty sink).
-    pub(crate) fn sink_key(&self, key: &str) {
+    /// empty sink), and on iOS where a deletion it is about to make goes
+    /// (`range`, UTF-16 in its text).
+    pub(crate) fn sink_key(&self, key: &str, range: Option<(usize, usize)>) {
         if key == "Backspace" && self.sink.borrow().text.is_empty() {
             self.key(&KeyEvent::new("Backspace"));
+            return;
         }
+        let mut sink = self.sink.borrow_mut();
+        // Where the platform is about to delete (iOS says): read with the
+        // text it reports next. Composing, the text is the composition's.
+        sink.deletion = match (key, range) {
+            ("Backspace", Some((start, end))) if start < end && !sink.composing => {
+                Some((start, end))
+            }
+            _ => None,
+        };
+    }
+
+    /// The sink's key press: its key, and where the platform says the edit
+    /// goes (`start`, `end`, UTF-16, on iOS).
+    pub(crate) fn sink_key_event(&self, payload: &EventPayload) {
+        let EventPayload::Map(fields) = payload else {
+            return;
+        };
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(key, _)| *key == name)
+                .map(|(_, value)| value)
+        };
+        let Some(PayloadValue::Str(key)) = field("key") else {
+            return;
+        };
+        let range = match (field("start"), field("end")) {
+            (Some(PayloadValue::Number(start)), Some(PayloadValue::Number(end)))
+                if *start >= 0.0 && *end >= *start =>
+            {
+                Some((*start as usize, *end as usize))
+            }
+            _ => None,
+        };
+        self.sink_key(key, range);
     }
 
     // Keys.
@@ -1396,6 +1553,20 @@ impl Rv {
                 self.set_selection(Selection::near(&p, m.dir), true);
             }
             return;
+        }
+        // Left or Right onto a selectable inline atom drawn by a node view
+        // (a chip) selects it as a node, as ProseMirror does; the next one
+        // leaves it on the far side. Only a node view shows it is selected
+        // (its `selected`): an atom drawn otherwise (a built-in image) is
+        // stepped over, as the caret, hidden under a node selection, would
+        // leave nothing to see.
+        if !m.extend
+            && m.unit == Unit::Char
+            && let Some(node) = inline_node_beside(&doc, &sel, m.dir, |node| {
+                self.node_view(node.ty().name()).is_some()
+            })
+        {
+            return self.set_selection(node, true);
         }
         let head = sel.head();
         let affinity = sel.affinity();
@@ -1733,8 +1904,11 @@ impl Rv {
         tr.set_origin(TransactionOrigin::Api);
         self.session
             .dispatch(tr)
-            .map(|_| ())
-            .map_err(|e| format!("setDocJson: {e}"))
+            .map_err(|e| format!("setDocJson: {e}"))?;
+        // The sink held what was typed into the document this replaced:
+        // an input method must not read it as text still there.
+        self.empty_sink();
+        Ok(())
     }
 
     // The clipboard.
@@ -1772,10 +1946,12 @@ impl Rv {
     /// `clipboard_text_parser`; then `transform_pasted`, and `handle_paste`
     /// or a replace of the selection. Into code, the plain text is pasted
     /// as it is; HTML that parses to nothing falls back to the text.
-    /// A paste: files go to the app (`onPasteFiles`), text and HTML into
-    /// the document.
+    /// A paste: files go to the app (`onPasteFiles`) with any text and HTML
+    /// copied along with them, which the app inserts if it wants; otherwise
+    /// text and HTML go into the document.
     pub(crate) fn paste_event(&self, p: &nsh_core::PasteEvent) {
-        if self.editable() && (!p.files.is_empty() || !p.uris.is_empty()) {
+        if self.editable() && (!p.files.is_empty() || !p.too_large.is_empty() || !p.uris.is_empty())
+        {
             let files = p
                 .files
                 .iter()
@@ -1788,7 +1964,18 @@ impl Rv {
             self.cx
                 .emit(RichEditorEvent::PasteFiles(RichEditorPastedFiles {
                     files,
+                    too_large: p
+                        .too_large
+                        .iter()
+                        .map(|file| RichEditorUnreadFile {
+                            name: file.name.clone(),
+                            mime: file.mime.clone(),
+                            size: file.len,
+                        })
+                        .collect(),
                     uris: p.uris.clone(),
+                    text: p.text.clone(),
+                    html: p.html.clone(),
                 }));
             return;
         }
@@ -3249,6 +3436,43 @@ pub(crate) fn drop_transaction(
     tr.set_meta("uiEvent", Value::from("drop"));
     tr.scroll_into_view();
     Some(tr)
+}
+
+/// The node selection of the inline atom right beside a caret toward
+/// `dir`, when its type can be selected and `shown` says its selection
+/// shows (prosemirror-view's `selectHorizontally`). Atoms whose spec turns
+/// `selectable` off (a mention, a hard break) are left to the caret, which
+/// steps over them.
+fn inline_node_beside(
+    doc: &Node,
+    sel: &Selection,
+    dir: i32,
+    shown: impl Fn(&Node) -> bool,
+) -> Option<Selection> {
+    if !sel.empty() || sel.as_text().is_none() {
+        return None;
+    }
+    let head = sel.resolved_head();
+    // An atom is a child of the textblock, so it is beside the caret only
+    // between children; inside a text, `node_after` and `node_before`
+    // would cut a copy of it on every press.
+    if head.text_offset() != 0 || !head.parent().inline_content() {
+        return None;
+    }
+    let node = if dir > 0 {
+        head.node_after()
+    } else {
+        head.node_before()
+    }?;
+    if node.is_text() || !node.is_atom() || !NodeSelection::is_selectable(&node) || !shown(&node) {
+        return None;
+    }
+    let from = if dir > 0 {
+        head.pos
+    } else {
+        head.pos - node.node_size()
+    };
+    Some(NodeSelection::create(doc, from))
 }
 
 /// A textblock's content as text: its texts, and U+FFFC for each inline

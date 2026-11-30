@@ -22,11 +22,11 @@
 //! app's or all notifications off in Settings, which is what `denied` is, so
 //! the permission is never `default` and asking asks nothing.
 //!
-//! The press reaches [`Activator`], on the UI thread (COM calls an apartment's
-//! objects through its message loop). The class is registered with COM on
-//! every start ([`start`]), before the window opens: a toast left in the
-//! notification center by an earlier run would otherwise start a second
-//! process when pressed.
+//! [`Activator`] delivers presses on the UI thread that owns the listener,
+//! running directly when COM calls on that thread and posting otherwise.
+//! The class is registered with COM on every start ([`start`]), before the
+//! window opens: a toast left in the notification center by an earlier run
+//! would otherwise start a second process when pressed.
 
 use std::{
     cell::{Cell, RefCell},
@@ -70,14 +70,14 @@ use windows::{
             Shell::{ITaskbarList3, TaskbarList},
             WindowsAndMessaging::{
                 CreateIconIndirect, DestroyIcon, GA_ROOT, GetAncestor, HICON, ICONINFO, IsIconic,
-                RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SetForegroundWindow, ShowWindow,
+                RegisterWindowMessageW, SM_CXSMICON, SW_RESTORE, SW_SHOWNOACTIVATE, ShowWindow,
             },
         },
     },
     core::{BOOL, GUID, HSTRING, IUnknown, Interface, PCWSTR, Ref, Result, implement, w},
 };
 
-use crate::surface::Surface;
+use crate::{surface::Surface, window::UiThread};
 
 /// The group of every toast: a toast is found by its tag and group.
 const GROUP: &str = "nsh";
@@ -102,8 +102,6 @@ thread_local! {
     static LISTENER: RefCell<Option<Weak<Surface>>> = const { RefCell::new(None) };
     /// Presses before the app listens.
     static PRESSES: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
-    /// The count on the taskbar button, put back when the button is made anew.
-    static BADGE: Cell<u32> = const { Cell::new(0) };
 }
 
 /// Makes the process the app `id` ([`start`]) for an [`AppView`] that owns
@@ -129,7 +127,10 @@ pub(crate) fn start(id: &str, name: &str, icon: Option<&Path>) {
     }
     APP.with(|app| *app.borrow_mut() = Some((id.to_owned(), name.to_owned())));
     ICON.with(|i| *i.borrow_mut() = icon.and_then(|icon| std::path::absolute(icon).ok()));
-    let factory: IClassFactory = Factory.into();
+    let factory: IClassFactory = Factory {
+        ui: UiThread::current(),
+    }
+    .into();
     // SAFETY: a valid class id and factory. The registration lasts as the
     // process does, so its cookie is not kept.
     let registered = unsafe {
@@ -147,10 +148,18 @@ pub(crate) fn start(id: &str, name: &str, icon: Option<&Path>) {
 
 /// Applies `command`, reporting to `surface`. On the UI thread.
 pub(crate) fn command(surface: &Rc<Surface>, command: &NotificationCommand) {
+    #[cfg(test)]
+    ON_COMMAND.with(|hook| {
+        if let Some(f) = &*hook.borrow() {
+            f();
+        }
+    });
     match command {
         NotificationCommand::SetBadge(count) => {
-            BADGE.set(*count);
-            apply_badge(surface);
+            surface.notification_badge.set(*count);
+            for window in std::iter::once(root(surface)).chain(crate::app_window::hwnds(surface)) {
+                apply_badge(window, *count);
+            }
         }
         NotificationCommand::Permission { id, ask: _ } => {
             answer_permission(surface, *id, permission());
@@ -182,6 +191,12 @@ pub(crate) fn command(surface: &Rc<Surface>, command: &NotificationCommand) {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    /// Called as a notification command runs, for tests.
+    pub(crate) static ON_COMMAND: RefCell<Option<Box<dyn Fn()>>> = const { RefCell::new(None) };
+}
+
 /// The message the shell sends a window when its taskbar button is made: the
 /// first time, and when Explorer restarts, which forgets the overlay.
 pub(crate) fn taskbar_button_created() -> u32 {
@@ -190,10 +205,16 @@ pub(crate) fn taskbar_button_created() -> u32 {
     *MESSAGE.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarButtonCreated")) })
 }
 
-/// Puts the count back on the taskbar button just made.
-pub(crate) fn button_created(surface: &Rc<Surface>) {
-    if BADGE.get() > 0 {
-        apply_badge(surface);
+/// Puts the count back on the host's taskbar button just made.
+pub(crate) fn button_created(surface: &Surface) {
+    reapply_badge(surface, root(surface));
+}
+
+/// Restores the owning surface's badge on a newly made taskbar button.
+pub(crate) fn reapply_badge(surface: &Surface, window: HWND) {
+    let count = surface.notification_badge.get();
+    if count != 0 {
+        apply_badge(window, count);
     }
 }
 
@@ -425,7 +446,9 @@ fn class_key(class: &GUID) -> String {
 
 /// Makes the app's [`Activator`]s for COM.
 #[implement(IClassFactory)]
-struct Factory;
+struct Factory {
+    ui: UiThread,
+}
 
 impl IClassFactory_Impl for Factory_Impl {
     fn CreateInstance(
@@ -437,7 +460,7 @@ impl IClassFactory_Impl for Factory_Impl {
         if outer.is_some() {
             return Err(windows::Win32::Foundation::CLASS_E_NOAGGREGATION.into());
         }
-        let activator: INotificationActivationCallback = Activator.into();
+        let activator: INotificationActivationCallback = Activator { ui: self.ui }.into();
         // SAFETY: COM's output pointer and the interface it asks for.
         unsafe { activator.query(interface, object) }.ok()
     }
@@ -449,7 +472,9 @@ impl IClassFactory_Impl for Factory_Impl {
 
 /// Hears the presses of the app's toasts.
 #[implement(INotificationActivationCallback)]
-struct Activator;
+struct Activator {
+    ui: UiThread,
+}
 
 impl INotificationActivationCallback_Impl for Activator_Impl {
     fn Activate(
@@ -467,7 +492,14 @@ impl INotificationActivationCallback_Impl for Activator_Impl {
         };
         // The toast's `launch` (`toast_xml`); a toast of no id is not NSH's.
         if let Some(id) = from_hex(&arguments).filter(|id| !id.is_empty()) {
-            pressed(id);
+            // Run synchronously when COM is already on the UI thread (STA) so
+            // foreground activation happens before Activate returns; marshal
+            // otherwise (e.g. MTA RPC worker thread).
+            if self.ui.is_current() {
+                pressed(id);
+            } else {
+                self.ui.invoke(move || pressed(id));
+            }
         }
         Ok(())
     }
@@ -481,14 +513,19 @@ fn pressed(id: String) {
         PRESSES.with(|p| p.borrow_mut().push(id));
         return;
     };
-    let window = root(&surface);
-    // SAFETY: plain calls on the app's window. The system lets the process a
-    // toast activates take the foreground.
-    unsafe {
-        if IsIconic(window).as_bool() {
-            let _ = ShowWindow(window, SW_RESTORE);
+    if let Some(window) = crate::app_window::activation_target(&surface, root(&surface)) {
+        // SAFETY: plain calls on the chosen window.
+        unsafe {
+            if IsIconic(window).as_bool() {
+                let command = if crate::window::in_background() {
+                    SW_SHOWNOACTIVATE
+                } else {
+                    SW_RESTORE
+                };
+                let _ = ShowWindow(window, command);
+            }
         }
-        let _ = SetForegroundWindow(window);
+        crate::window::set_foreground(window);
     }
     surface.event(
         ROOT_ID,
@@ -522,25 +559,31 @@ fn answer_shown(surface: &Surface, id: u32, shown: bool) {
     );
 }
 
-/// The top-level window of `surface`: the one with a taskbar button.
+/// The top-level window that hosts `surface`.
 fn root(surface: &Surface) -> HWND {
     // SAFETY: a plain call; a destroyed window gives a null one.
     unsafe { GetAncestor(surface.hwnd(), GA_ROOT) }
 }
 
-/// Shows [`BADGE`] on the surface's taskbar button. Without a button yet this
-/// fails, and [`button_created`] does it again.
-fn apply_badge(surface: &Surface) {
-    let window = root(surface);
+/// Shows the count on a window's taskbar button. If the button does not
+/// exist yet, [`reapply_badge`] restores the badge when the shell makes it.
+fn apply_badge(window: HWND, count: u32) {
     if window.is_invalid() {
         return;
     }
-    if let Err(err) = set_overlay(window, BADGE.get()) {
+    if let Err(err) = set_overlay(window, count) {
         log::debug!("notifications: no badge yet: {err}");
     }
 }
 
 fn set_overlay(window: HWND, count: u32) -> Result<()> {
+    // SAFETY: COM is initialized on the UI thread. Initialize the taskbar
+    // interface before allocating an icon so either failure returns safely.
+    let taskbar = unsafe {
+        let taskbar: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
+        taskbar.HrInit()?;
+        taskbar
+    };
     let label = badge_label(count);
     let icon = if count == 0 {
         HICON::default()
@@ -548,11 +591,9 @@ fn set_overlay(window: HWND, count: u32) -> Result<()> {
         badge_icon(&label, crate::window::dpi(window))?
     };
     let description = HSTRING::from(label.as_str());
-    // SAFETY: COM is initialized on the UI thread and the icon is valid; the
-    // taskbar copies it, so it is destroyed here.
+    // SAFETY: a valid icon (or null to clear). The taskbar copies the icon,
+    // so destroy it even if setting the overlay fails.
     unsafe {
-        let taskbar: ITaskbarList3 = CoCreateInstance(&TaskbarList, None, CLSCTX_INPROC_SERVER)?;
-        taskbar.HrInit()?;
         let set = taskbar.SetOverlayIcon(window, icon, &description);
         if !icon.is_invalid() {
             let _ = DestroyIcon(icon);
@@ -758,6 +799,21 @@ mod tests {
     }
 
     #[test]
+    fn setting_a_badge_leaves_other_surfaces_unchanged() {
+        let first = Surface::new(nsh_engine::Environment::default());
+        let second = Surface::new(nsh_engine::Environment::default());
+
+        command(&first, &NotificationCommand::SetBadge(2));
+        assert_eq!(first.notification_badge.get(), 2);
+        assert_eq!(second.notification_badge.get(), 0);
+
+        command(&second, &NotificationCommand::SetBadge(1));
+        command(&first, &NotificationCommand::SetBadge(0));
+        assert_eq!(first.notification_badge.get(), 0);
+        assert_eq!(second.notification_badge.get(), 1);
+    }
+
+    #[test]
     fn the_badge_is_white_text_on_a_red_disc() {
         let size = 16;
         let mut pixels = vec![0; size * size];
@@ -777,5 +833,56 @@ mod tests {
             // SAFETY: the icon just made.
             unsafe { DestroyIcon(icon) }.unwrap();
         }
+    }
+
+    #[test]
+    fn activator_delivers_presses_on_the_ui_thread_both_inline_and_across_threads() {
+        use windows::Win32::UI::WindowsAndMessaging::{
+            DispatchMessageW, MSG, PM_REMOVE, PeekMessageW,
+        };
+
+        let ui = UiThread::current();
+        assert!(ui.is_current());
+        LISTENER.with(|l| *l.borrow_mut() = None);
+        PRESSES.with(|p| p.borrow_mut().clear());
+
+        // Calling Activate on the UI thread delivers synchronously without
+        // waiting for the message loop.
+        let inline: INotificationActivationCallback = Activator { ui }.into();
+        let inline_arg = HSTRING::from(hex("inline-press"));
+        // SAFETY: valid null-terminated string and empty user-input slice.
+        unsafe { inline.Activate(PCWSTR::null(), &inline_arg, &[]) }.unwrap();
+        assert_eq!(
+            PRESSES.with(|p| std::mem::take(&mut *p.borrow_mut())),
+            vec!["inline-press".to_owned()]
+        );
+
+        // Calling Activate from another thread posts to the UI thread's
+        // dispatcher window.
+        std::thread::spawn(move || {
+            assert!(!ui.is_current());
+            let off_thread: INotificationActivationCallback = Activator { ui }.into();
+            let arg = HSTRING::from(hex("cross-thread-press"));
+            // SAFETY: valid null-terminated string and empty user-input slice.
+            unsafe { off_thread.Activate(PCWSTR::null(), &arg, &[]) }.unwrap();
+        })
+        .join()
+        .unwrap();
+
+        assert!(
+            PRESSES.with(|p| p.borrow().is_empty()),
+            "cross-thread press waits for the UI message loop"
+        );
+        let mut msg = MSG::default();
+        // SAFETY: pumping queued messages on this thread.
+        unsafe {
+            while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                DispatchMessageW(&msg);
+            }
+        }
+        assert_eq!(
+            PRESSES.with(|p| std::mem::take(&mut *p.borrow_mut())),
+            vec!["cross-thread-press".to_owned()]
+        );
     }
 }

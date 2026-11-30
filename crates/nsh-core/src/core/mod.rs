@@ -15,6 +15,7 @@ mod relations;
 mod renders;
 mod resize_anchor;
 mod scrollbars;
+mod selection_ends;
 mod services;
 mod slots;
 mod sticky;
@@ -234,6 +235,9 @@ enum Kind {
     Native,
     Overlay,
     Shader,
+    /// A GPU view ([`crate::gpu`]): a view whose box its renderer draws
+    /// under its children, with a native component's own props.
+    GpuView,
 }
 
 impl Kind {
@@ -252,6 +256,7 @@ impl Kind {
                 | Kind::InputAccessory
                 | Kind::Overlay
                 | Kind::Shader
+                | Kind::GpuView
         )
     }
 
@@ -280,9 +285,14 @@ impl Kind {
             Kind::Native => ViewKind::Native,
             // A shader's view is a view the platform draws its layer in
             // (`MountItem::Shader`), under its children.
-            Kind::View | Kind::Cell | Kind::RawText | Kind::Overlay | Kind::Shader => {
-                ViewKind::View
-            }
+            // A GPU view's, the view the platform shows its frames in
+            // (`MountItem::GpuView`), under its children.
+            Kind::View
+            | Kind::Cell
+            | Kind::RawText
+            | Kind::Overlay
+            | Kind::Shader
+            | Kind::GpuView => ViewKind::View,
         }
     }
 
@@ -312,6 +322,7 @@ impl Kind {
             | Tag::ShaderTransition
             | Tag::ScreenEffect
             | Tag::ScreenTransition => Kind::Shader,
+            Tag::GpuView => Kind::GpuView,
         }
     }
 
@@ -345,6 +356,9 @@ struct ComponentState {
     /// `slots` changed since the platform was last told (a `Cell`: the
     /// commit clears it while it reads the node).
     slots_changed: std::cell::Cell<bool>,
+    /// A GPU view's renderer ([`crate::gpu`]); a native component's is
+    /// its `name`.
+    source: Option<crate::gpu::GpuSource>,
 }
 
 impl ComponentState {
@@ -734,6 +748,11 @@ struct Node {
     /// the platform draws one exactly where the layout reserved it. `None`
     /// off a terminal: the border as styled.
     cell_border: Option<u8>,
+    /// In a terminal, its layout laid it out as its accessibility label in
+    /// place of its content (`terminal_layout`'s icon controls): mounted as
+    /// [`ViewStyle::shows_label`], so the platform draws the label exactly
+    /// where the layout gave it a row.
+    cell_label: bool,
     /// The multiline input a built-in bar is beside, at its frame and just
     /// above it (a bar of a scroll view draws above all of its children).
     beside: Key,
@@ -952,6 +971,7 @@ impl Node {
         if self.spare || self.hidden_in_text {
             style.hidden = true;
         }
+        style.shows_label = self.cell_label;
         if let Some(sides) = self.cell_border {
             let w = &mut style.borders.widths;
             for (bit, side) in [&mut w.top, &mut w.right, &mut w.bottom, &mut w.left]
@@ -1063,6 +1083,7 @@ impl Node {
             fixed_view: false,
             decoration: false,
             cell_border: None,
+            cell_label: false,
             beside: NO_KEY,
             class_pointer: crate::props::PointerEvents::Auto,
             pointer_auto_inside: false,
@@ -1094,7 +1115,7 @@ impl Node {
                 _ => None,
             }
             .map(Box::new),
-            component: matches!(kind, Kind::Native).then(Box::default),
+            component: matches!(kind, Kind::Native | Kind::GpuView).then(Box::default),
             slot: None,
             gestures: GestureValues::default(),
             pan_enabled: true,
@@ -2186,12 +2207,15 @@ impl<M: TextEngine> Core<M> {
         if options.attributes.is_empty() {
             return;
         }
-        let _ = self.apply_op(Op::Command {
-            id: crate::ROOT_ID,
-            command: Command::Desktop(Box::new(crate::desktop::DesktopCommand::SetAttributes(
-                Box::new(options.attributes.clone()),
-            ))),
-        });
+        // The launch defaults are the host's, read before the app runs:
+        // they are not the sandboxed app acting on the main window.
+        if self.key(crate::ROOT_ID).is_ok() {
+            self.window_command(
+                crate::ROOT_ID,
+                crate::desktop::DesktopCommand::SetAttributes(Box::new(options.attributes.clone())),
+                true,
+            );
+        }
     }
 
     /// Opens and applies the app's windows of its own with `backend`, an
@@ -2345,7 +2369,7 @@ impl<M: TextEngine> Core<M> {
             let root = self.nodes[self.root as usize].layout.expect("root layout");
             self.layout.set_style(root, root_style(viewport));
             self.needs_layout = true;
-            self.restyle_where(crate::tailwind::deps::WIDTH | crate::tailwind::deps::HEIGHT);
+            // Restyles what follows the window's size (`apply_environment`).
             self.components_viewport(viewport);
         }
     }
@@ -3153,7 +3177,7 @@ impl<M: TextEngine> Core<M> {
                 command: Command::Desktop(desktop),
             } if desktop.is_core_handled() => {
                 self.key(id)?;
-                self.window_command(id, *desktop);
+                self.window_command(id, *desktop, false);
                 Ok(())
             }
             Op::Command { id, command } => {
@@ -3168,7 +3192,12 @@ impl<M: TextEngine> Core<M> {
     /// record ([`Core::flush_windows`] sends what changed), opening one is
     /// checked against the capabilities and resolved, a placement is fitted
     /// on the displays there are.
-    fn window_command(&mut self, id: NodeId, command: crate::desktop::DesktopCommand) {
+    fn window_command(
+        &mut self,
+        id: NodeId,
+        command: crate::desktop::DesktopCommand,
+        launch: bool,
+    ) {
         use crate::desktop::{
             DesktopCommand, WindowPlacement, WindowRequest,
             window::{WindowRecord, placement_key},
@@ -3177,6 +3206,22 @@ impl<M: TextEngine> Core<M> {
             // The quit mode reaches past the app's view, as quitting does:
             // a sandboxed app without `application` keeps the platform's.
             DesktopCommand::SetQuitMode(_) if !self.access.allows_application() => {
+                self.deny(
+                    "the application (its main window, menu, tray, global shortcuts, quitting and restarting) is not granted: add `\"application\": true` to capabilities in nsh.json".into(),
+                );
+            }
+            // nsh.json's launch attributes are the host's, applied before
+            // the app runs; the app's own sets still need `application`.
+            DesktopCommand::SetAttributes(_)
+                if id == crate::ROOT_ID && !launch && !self.access.allows_application() =>
+            {
+                self.deny(
+                    "the application (its main window, menu, tray, global shortcuts, quitting and restarting) is not granted: add `\"application\": true` to capabilities in nsh.json".into(),
+                );
+            }
+            DesktopCommand::Request(WindowRequest::SetPlacement(_))
+                if id == crate::ROOT_ID && !self.access.allows_application() =>
+            {
                 self.deny(
                     "the application (its main window, menu, tray, global shortcuts, quitting and restarting) is not granted: add `\"application\": true` to capabilities in nsh.json".into(),
                 );
@@ -4090,15 +4135,23 @@ impl<M: TextEngine> Core<M> {
                 }
                 // A context menu shows in the app's own view, and the
                 // windows the app opens are `capabilities.windows`'
-                // (`Access::check_window`): neither needs `application`. The main
-                // window, the application menu, the tray, global shortcuts
-                // and quitting reach past the app's view and do.
+                // (`Access::check_window`): neither needs `application`. The
+                // main window, the application menu, the tray, global
+                // shortcuts and quitting reach past the app's view and do.
+                // The core-handled window commands (a window's attributes, a
+                // placement, opening one) are checked where they are applied,
+                // so that nsh.json's launch attributes reach the main window
+                // while the app's own sets need `application`. Fitting a
+                // window's content is the core's own follow-up.
                 Command::Desktop(desktop)
                     if !self.access.allows_application()
+                        && !desktop.is_core_handled()
                         && !matches!(
                             **desktop,
                             crate::desktop::DesktopCommand::PopupMenu { .. }
-                                | crate::desktop::DesktopCommand::OpenWindow(_)
+                                | crate::desktop::DesktopCommand::Request(
+                                    crate::desktop::WindowRequest::SetContentSize { .. }
+                                )
                         )
                         && (id == crate::ROOT_ID || !desktop.is_window_command()) =>
                 {
@@ -4133,7 +4186,7 @@ impl<M: TextEngine> Core<M> {
                 _ => {}
             }
             // Platforms count the scrolls they applied; lists count theirs.
-            if let Command::ScrollTo { x, y, .. } = command
+            if let Command::ScrollTo { x, y, animated } = command
                 && self.nodes[key as usize].kind == Kind::Scroll
             {
                 let horizontal = self.nodes[key as usize]
@@ -4141,7 +4194,13 @@ impl<M: TextEngine> Core<M> {
                     .as_ref()
                     .is_some_and(|s| s.horizontal);
                 let to = if horizontal { x.0 } else { y.0 };
-                self.scroll_issued(key, PendingScroll::To(to));
+                self.scroll_issued(
+                    key,
+                    PendingScroll::To {
+                        offset: to,
+                        animated,
+                    },
+                );
                 if let Some(scroll) = self.nodes[key as usize].scroll.as_mut() {
                     scroll.target = Some((scroll.issued, (x.0, y.0)));
                 }
@@ -4323,7 +4382,7 @@ impl<M: TextEngine> Core<M> {
             // A native component draws itself where the platform
             // registered one, and is blank where it did not.
             Kind::Image => terminal_layout::LeftOut::Picture,
-            Kind::Video | Kind::WebView | Kind::Shader | Kind::Canvas => {
+            Kind::Video | Kind::WebView | Kind::Shader | Kind::GpuView | Kind::Canvas => {
                 terminal_layout::LeftOut::IfIcon
             }
             _ => terminal_layout::LeftOut::No,
@@ -4419,6 +4478,7 @@ impl<M: TextEngine> Core<M> {
                     | Kind::Video
                     | Kind::WebView
                     | Kind::Shader
+                    | Kind::GpuView
             ),
             input: kind == Kind::Input,
             glyphs,
@@ -4691,6 +4751,7 @@ impl<M: TextEngine> Core<M> {
             self.inherited_text_style(key).inherit(&node.text_style),
             node.paragraph.font_multiplier(self.font_scale),
         );
+        text.paragraph_strut = Some(style);
         if multiline {
             text.push(&broken_runs(content), style);
         } else {
@@ -5381,9 +5442,17 @@ impl<M: TextEngine> Core<M> {
         let files = self.media_files.clone();
         let mut refused = Vec::new();
         let checked = &mut self.canvas_images;
+        // Each file's answer for this drawing: a drawing names the same
+        // image many times (a game's map draws thousands of tiles from a
+        // few sheets), and resolving a file is disk work, once per image.
+        let mut files_here: rustc_hash::FxHashMap<Arc<str>, Option<Arc<str>>> =
+            rustc_hash::FxHashMap::default();
         drawing.ops.retain_mut(|op| match op {
             crate::canvas::CanvasOp::DrawImage { image, .. } => {
-                let granted = match checked.get(&image.uri) {
+                let granted = match checked
+                    .get(&image.uri)
+                    .or_else(|| files_here.get(&image.uri))
+                {
                     Some(granted) => granted.clone(),
                     None => {
                         let granted = access
@@ -5398,6 +5467,8 @@ impl<M: TextEngine> Core<M> {
                                 checked.clear();
                             }
                             checked.insert(image.uri.clone(), granted.clone());
+                        } else {
+                            files_here.insert(image.uri.clone(), granted.clone());
                         }
                         granted
                     }
@@ -5415,6 +5486,9 @@ impl<M: TextEngine> Core<M> {
             }
             _ => true,
         });
+        // Reported once per drawing, not per draw.
+        refused.sort_unstable();
+        refused.dedup();
         for uri in refused {
             self.deny(media_not_granted(
                 "a canvas image",
@@ -5485,6 +5559,15 @@ impl<M: TextEngine> Core<M> {
             Prop::Native(NativeProp::AllowOrigin(Some(origin))) => {
                 Prop::Native(NativeProp::AllowOrigin(self.check_allow_origin(&origin)))
             }
+            Prop::Native(NativeProp::AllowNavigation(Some(hosts))) => {
+                match crate::access::WebHosts::parse(&hosts) {
+                    Ok(_) => Prop::Native(NativeProp::AllowNavigation(Some(hosts))),
+                    Err(e) => {
+                        self.deny(format!("`allowNavigation`: {e}"));
+                        Prop::Native(NativeProp::AllowNavigation(None))
+                    }
+                }
+            }
             prop => prop,
         };
         if self.access.is_unrestricted() {
@@ -5550,6 +5633,15 @@ impl<M: TextEngine> Core<M> {
                     None => {
                         refuse_media(self, "the video", &url);
                         Prop::Native(NativeProp::Src(None))
+                    }
+                }
+            }
+            Prop::Native(NativeProp::Poster(Some(url))) if kind == Kind::Video => {
+                match self.media_source(&url) {
+                    Some(granted) => Prop::Native(NativeProp::Poster(Some(granted.unwrap_or(url)))),
+                    None => {
+                        refuse_media(self, "the poster", &url);
+                        Prop::Native(NativeProp::Poster(None))
                     }
                 }
             }
@@ -6055,6 +6147,23 @@ impl<M: TextEngine> Core<M> {
                 self.create_instance(id, name);
                 return Ok(());
             }
+            // A GPU view names a renderer a UI set registered.
+            Prop::Component(name) if self.nodes[key as usize].kind == Kind::GpuView => {
+                let source = self.components.gpu_renderer(&name);
+                if source.is_none() {
+                    log::warn!(target: "js", "no GPU renderer is registered as `{name}`; the view draws nothing");
+                }
+                self.set_gpu_source(key, id, source);
+                return Ok(());
+            }
+            Prop::GpuRenderer(source) => {
+                if self.nodes[key as usize].kind == Kind::GpuView {
+                    self.set_gpu_source(key, id, source);
+                } else {
+                    log::warn!("a GPU renderer on node {id}, which is no GPU view");
+                }
+                return Ok(());
+            }
             Prop::ComponentSlot(name) => {
                 self.set_slot_name(id, name);
                 self.lay_out_through(key);
@@ -6182,10 +6291,11 @@ impl<M: TextEngine> Core<M> {
         match prop {
             Prop::Source(source) => {
                 if let Some(image) = node.image.as_mut() {
-                    let size = source.as_ref().and_then(|s| s.size);
                     // A `data:` URI is decoded here, once, not by every
                     // platform at every load.
-                    image.source = source.map(ImageSource::inline);
+                    let source = source.map(ImageSource::inline);
+                    let size = source.as_ref().and_then(ImageSource::natural_size);
+                    image.source = source;
                     flags |= dirty::IMAGE;
                     let layout = node.layout.expect("image layout");
                     if let Some(LeafContext::Image(natural)) =
@@ -8328,6 +8438,14 @@ impl<M: TextEngine> Core<M> {
                     name: name.clone(),
                 });
             }
+            // A GPU view's renderer, before its props (set later, it is
+            // sent then).
+            if let Some(source) = &component.source {
+                self.mount.push(MountItem::GpuView {
+                    id,
+                    source: Some(source.clone()),
+                });
+            }
         }
         if let Some(item) = self.creation_tracking(key) {
             self.mount.push(item);
@@ -8500,6 +8618,32 @@ impl<M: TextEngine> Core<M> {
     }
 
     #[inline]
+    /// Sets GPU view `key`'s renderer: sent with its `Create`, or now when
+    /// it is made already, with every prop again (a new renderer starts
+    /// from none).
+    fn set_gpu_source(&mut self, key: Key, id: NodeId, source: Option<crate::gpu::GpuSource>) {
+        let node = &mut self.nodes[key as usize];
+        let created = node.created;
+        let Some(component) = node.component.as_mut() else {
+            return;
+        };
+        if component.source == source {
+            return;
+        }
+        component.source = source.clone();
+        if !created {
+            return;
+        }
+        self.mount.push(MountItem::GpuView { id, source });
+        component.changed = component.props.iter().map(|(k, _)| k.clone()).collect();
+        let mut flags = dirty::COMPONENT;
+        if !component.slots.is_empty() {
+            component.slots_changed.set(true);
+            flags |= dirty::ANIMATION;
+        }
+        self.mark(key, flags);
+    }
+
     fn mark(&mut self, key: Key, flags: u32) {
         let node = &mut self.nodes[key as usize];
         node.dirty |= flags;
@@ -8749,6 +8893,7 @@ impl<M: TextEngine> Core<M> {
                 });
             }
             if flags & dirty::COMPONENT != 0
+                && self.nodes[key as usize].kind == Kind::Native
                 && let Some(component) = self.nodes[key as usize].component.as_ref()
                 && component.name.is_none()
             {
@@ -9105,7 +9250,9 @@ impl<M: TextEngine> Core<M> {
             .map(|align| (align, node.text_style.text_align_physical))
             .or_else(|| self.inherited_text_align(key))
             .unwrap_or_default();
+        let base = inherited.inherit(&node.text_style);
         let mut text = AttributedText {
+            paragraph_strut: Some(base),
             align: directed_align(align, node.rtl && !physical),
             writing_direction: node.text_style.writing_direction,
             rtl: node.rtl,
@@ -9123,7 +9270,6 @@ impl<M: TextEngine> Core<M> {
                 .or(highlight),
             ..AttributedText::default()
         };
-        let base = inherited.inherit(&node.text_style);
         let multiplier = node.paragraph.font_multiplier(self.font_scale);
         let inserted = self.update_attachments(key);
         let baselines = self.attachment_baselines(key);
@@ -9141,6 +9287,9 @@ impl<M: TextEngine> Core<M> {
         } = parts;
         self.hide_attachments(key, false);
         if multiplier != 1.0 {
+            if let Some(strut) = &mut text.paragraph_strut {
+                *strut = scaled(*strut, multiplier);
+            }
             for span in &mut text.spans {
                 span.style = scaled(span.style, multiplier);
             }
@@ -10802,7 +10951,7 @@ impl<M: TextEngine> Core<M> {
         } else {
             self.set_frame(key, frame);
         }
-        self.sync_cell_border(key, &unrounded);
+        self.sync_cell_style(key, layout, &unrounded);
         let kind = self.nodes[key as usize].kind;
         if kind == Kind::Input {
             let content = content_box(&l);
@@ -10846,9 +10995,10 @@ impl<M: TextEngine> Core<M> {
     }
 
     /// In a terminal, mounts node `key` without the borders its layout
-    /// `l` gives no Cell (`Node::cell_border`), again when that changes;
-    /// off a terminal, with its borders as styled again.
-    fn sync_cell_border(&mut self, key: Key, l: &taffy::Layout) {
+    /// `l` gives no Cell (`Node::cell_border`) and with whether that layout
+    /// shows its label (`Node::cell_label`), again when either changes;
+    /// off a terminal, with its borders as styled again and no label.
+    fn sync_cell_style(&mut self, key: Key, layout: LayoutId, l: &taffy::Layout) {
         let w = self.nodes[key as usize].view_style.borders.widths;
         let styled = [w.top, w.right, w.bottom, w.left]
             .iter()
@@ -10861,11 +11011,13 @@ impl<M: TextEngine> Core<M> {
                 .enumerate()
                 .fold(0u8, |m, (bit, &v)| m | (u8::from(v > 0.0) << bit))
         });
+        let label = self.layout.labelled(layout);
         let node = &mut self.nodes[key as usize];
-        if node.cell_border == sides {
+        if node.cell_border == sides && node.cell_label == label {
             return;
         }
         node.cell_border = sides;
+        node.cell_label = label;
         let id = node.id;
         let style = self.mounted_view_style(key);
         self.mount.push(MountItem::ViewStyle { id, style });
@@ -11295,6 +11447,12 @@ impl<M: TextEngine> Core<M> {
         // window follows a jump in this same commit. In its parent's
         // viewport, the view around it scrolls instead.
         let mut outer_to = None;
+        // The `ScrollTo`s sent with this layout, recorded after its
+        // anchoring `ScrollBy` (below): the platform applies that one
+        // first, a mount item before the commands. Counted the other way,
+        // a report between the two would replay the `ScrollBy` over the
+        // `ScrollTo` and leave the list believed away from where it is.
+        let mut scrolls_to = Vec::new();
         for (target, command) in &mut self.commands {
             if *target != id {
                 continue;
@@ -11341,7 +11499,7 @@ impl<M: TextEngine> Core<M> {
                 outer_to = Some((o.start + offset, animated));
                 continue;
             }
-            list.issue_scroll_to(offset);
+            scrolls_to.push((offset, animated));
             let (x, y) = if horizontal {
                 (Points(offset), Points::ZERO)
             } else {
@@ -11364,11 +11522,7 @@ impl<M: TextEngine> Core<M> {
         if let (Some(offset), Some(o)) = (retarget, &outer) {
             outer_to = Some((o.start + offset, true));
         } else if let Some(offset) = retarget {
-            self.nodes[key as usize]
-                .list
-                .as_mut()
-                .expect("list")
-                .issue_scroll_to(offset);
+            scrolls_to.push((offset, true));
             let (x, y) = if horizontal {
                 (Points(offset), Points::ZERO)
             } else {
@@ -11674,12 +11828,12 @@ impl<M: TextEngine> Core<M> {
             .as_ref()
             .and_then(|s| s.content)
             .map_or(0.0, |c| if horizontal { c.width.0 } else { c.height.0 });
+        let list = self.nodes[key as usize].list.as_mut().expect("list");
         if anchor != 0.0 {
-            self.nodes[key as usize]
-                .list
-                .as_mut()
-                .expect("list")
-                .issue_scroll_by(anchor);
+            list.issue_scroll_by(anchor);
+        }
+        for (offset, animated) in scrolls_to {
+            list.issue_scroll_to(offset, animated);
         }
         let scroll_by = (anchor != 0.0).then(|| {
             let (dx, dy) = if horizontal {
@@ -12019,19 +12173,55 @@ fn content_box(l: &taffy::Layout) -> Bounds<Points> {
     )
 }
 
+/// An image's minimum and maximum content-box sizes ([`image_size`]).
+#[derive(Default)]
+struct ImageLimits {
+    min: taffy::Size<Option<f32>>,
+    max: taffy::Size<Option<f32>>,
+}
+
+impl ImageLimits {
+    fn width(&self, w: f32) -> f32 {
+        clamp_side(w, self.min.width, self.max.width)
+    }
+
+    fn height(&self, h: f32) -> f32 {
+        clamp_side(h, self.min.height, self.max.height)
+    }
+}
+
+fn clamp_side(v: f32, min: Option<f32>, max: Option<f32>) -> f32 {
+    let v = max.map_or(v, |max| v.min(max));
+    min.map_or(v, |min| v.max(min))
+}
+
 /// Size of an image with a known natural size: fill a known dimension and
-/// keep the aspect ratio for the other.
-fn image_size(natural: Size<Points>, w: Option<f32>, h: Option<f32>) -> taffy::Size<f32> {
+/// keep the aspect ratio for the other, within `limits`.
+fn image_size(
+    natural: Size<Points>,
+    w: Option<f32>,
+    h: Option<f32>,
+    limits: &ImageLimits,
+) -> taffy::Size<f32> {
     let ratio = if natural.height > Points::ZERO {
         natural.width / natural.height
     } else {
         1.0
     };
     let (width, height) = match (w, h) {
-        (Some(w), None) => (w, w / ratio),
-        (None, Some(h)) => (h * ratio, h),
+        (Some(w), None) => (w, limits.height(w / ratio)),
+        (None, Some(h)) => (limits.width(h * ratio), h),
         (Some(w), Some(h)) => (w, h),
-        (None, None) => (natural.width.0, natural.height.0),
+        (None, None) => {
+            let width = limits.width(natural.width.0);
+            let height = width / ratio;
+            let clamped = limits.height(height);
+            if clamped == height {
+                (width, height)
+            } else {
+                (limits.width(clamped * ratio), clamped)
+            }
+        }
     };
     taffy::Size { width, height }
 }
@@ -12087,6 +12277,10 @@ fn fitted<M: TextEngine>(
 ) -> AttributedText {
     let scaled = |scale: f32| {
         let mut t = text.clone();
+        if let Some(strut) = &mut t.paragraph_strut {
+            strut.font_size *= scale;
+            strut.line_height *= scale;
+        }
         for span in &mut t.spans {
             span.style.font_size *= scale;
             span.style.line_height *= scale;
@@ -12387,6 +12581,37 @@ fn measure_leaf_size<M: TextEngine>(
         inset
     };
     let image = matches!(cx, Some(LeafContext::Image(_)));
+    // An image with a natural size keeps its aspect ratio within its
+    // minimum and maximum sizes, as CSS's replaced elements do: a 60 × 30
+    // image with a 40 point maximum width is 40 × 20, not 40 × 30. Taffy
+    // clamps the measured size afterwards, one axis at a time.
+    let image_limits = match &cx {
+        Some(LeafContext::Image(Some(_))) => {
+            let parent = input.parent_size;
+            let content = |v: Option<f32>, inset: f32| {
+                v.map(|v| match style.box_sizing {
+                    taffy::BoxSizing::BorderBox => (v - inset).max(0.0),
+                    taffy::BoxSizing::ContentBox => v,
+                })
+            };
+            let inset = (style.padding.resolve_or_zero(parent.width, |_, _| 0.0)
+                + style.border.resolve_or_zero(parent.width, |_, _| 0.0))
+            .sum_axes();
+            let min: taffy::Size<Option<f32>> = style.min_size.maybe_resolve(parent, |_, _| 0.0);
+            let max: taffy::Size<Option<f32>> = style.max_size.maybe_resolve(parent, |_, _| 0.0);
+            ImageLimits {
+                min: taffy::Size {
+                    width: content(min.width, inset.width),
+                    height: content(min.height, inset.height),
+                },
+                max: taffy::Size {
+                    width: content(max.width, inset.width),
+                    height: content(max.height, inset.height),
+                },
+            }
+        }
+        _ => ImageLimits::default(),
+    };
     let mut output = taffy::compute_leaf_layout(
         input,
         style,
@@ -12406,6 +12631,9 @@ fn measure_leaf_size<M: TextEngine>(
                 width: available.width.map_definite_value(|w| w.max(0.0)),
                 height: available.height.map_definite_value(|h| h.max(0.0)),
             };
+            if let Some(LeafContext::Image(Some(natural))) = cx {
+                return image_size(*natural, known.width, known.height, &image_limits);
+            }
             measure_content(engine, cache, cx, known, available, input_max_height)
         },
     );
@@ -12478,7 +12706,9 @@ fn measure_content<M: TextEngine>(
                 }),
             }
         }
-        Some(LeafContext::Image(Some(natural))) => image_size(*natural, known.width, known.height),
+        Some(LeafContext::Image(Some(natural))) => {
+            image_size(*natural, known.width, known.height, &ImageLimits::default())
+        }
         Some(LeafContext::Native(Some(own))) => taffy::Size {
             width: known.width.unwrap_or(own.width.0),
             height: known.height.unwrap_or(own.height.0),
@@ -12772,6 +13002,9 @@ fn apply_native(control: &mut NativeProps, prop: NativeProp) {
         (NativeProps::WebView(p), P::AllowOrigin(v)) => {
             p.allow_origin = v.and_then(|o| crate::access::WebOrigin::parse(&o).ok());
         }
+        (NativeProps::WebView(p), P::AllowNavigation(v)) => {
+            p.allow_navigation = v.and_then(|h| crate::access::WebHosts::parse(&h).ok());
+        }
         (NativeProps::WebView(p), P::InjectedJavaScript(v)) => p.injected_js = v,
         (NativeProps::WebView(p), P::InjectedJavaScriptBefore(v)) => p.injected_js_before = v,
         (NativeProps::WebView(p), P::UserAgent(v)) => p.user_agent = v,
@@ -12789,6 +13022,7 @@ fn apply_native(control: &mut NativeProps, prop: NativeProp) {
             }
         }
         (NativeProps::Video(p), P::Src(v)) => p.source = v,
+        (NativeProps::Video(p), P::Poster(v)) => p.poster = v,
         (NativeProps::Video(p), P::Paused(v)) => p.paused = v,
         (NativeProps::Video(p), P::Muted(v)) => p.muted = v,
         (NativeProps::Video(p), P::Volume(v)) => p.volume = v.clamp(0.0, 1.0),
@@ -13201,7 +13435,6 @@ fn shown_by(item: &MountItem) -> Shown {
                 | C::OpenUrl { .. }
                 | C::OpenAppSettings { .. }
                 | C::PickScreenColor { .. }
-                | C::Share { .. }
                 | C::RenderCanvas { .. }
                 | C::FileRequest { .. }
                 | C::Audio { .. }

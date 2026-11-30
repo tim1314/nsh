@@ -40,7 +40,7 @@ use nsh_core::{
     AttributedText, Bounds, Color, EventKind, EventPayload, NodeId, PayloadValue, Point, Points,
     geometry::{bounds, point, px, size},
     selection::{
-        Handle, KeptRows, SelectionModel, SelectionTexts, TextPosition, autoscroll_step,
+        Handle, KeptRows, SelectionModel, SelectionTexts, TextPosition, autoscroll_step, marker_of,
         reading_order, reorder,
     },
 };
@@ -90,6 +90,8 @@ struct Entry {
     frame: Bounds<Points>,
     /// It continues the text before it (`ViewProps::continues_text`).
     continues: bool,
+    /// The list marker beside it (`selection::marker_of`).
+    marker: Option<String>,
 }
 
 /// The texts of an area as the model sees them.
@@ -118,6 +120,10 @@ impl SelectionTexts for AreaTexts {
 
     fn copied(&self, i: usize, range: std::ops::Range<u32>) -> String {
         self.entries[i].text.copied_text(range)
+    }
+
+    fn attributed(&self, i: usize) -> Option<&AttributedText> {
+        Some(&self.entries[i].text)
     }
 
     fn frame(&self, i: usize) -> Bounds<Points> {
@@ -157,12 +163,17 @@ impl SelectionTexts for AreaTexts {
     fn continues(&self, i: usize) -> bool {
         self.entries[i].continues
     }
+
+    fn marker(&self, i: usize) -> Option<&str> {
+        self.entries[i].marker.as_deref()
+    }
 }
 
 impl AreaTexts {
     /// The texts of `area`'s subtree, in document order.
     fn list(area: &UIView) -> Self {
-        fn walk(view: &UIView, area: &UIView, out: &mut Vec<Entry>) {
+        type Chrome = Option<(String, Bounds<Points>)>;
+        fn walk(view: &UIView, area: &UIView, out: &mut Vec<Entry>, chrome: &mut Chrome) {
             // In reading order: a virtual list's recycled cells are mounted
             // in no particular order.
             let start = out.len();
@@ -183,24 +194,29 @@ impl AreaTexts {
                     let Some(content) = text.attributed() else {
                         continue;
                     };
-                    if content.selectable == Some(false) {
-                        continue;
-                    }
                     let Some(rect) = text.content_box() else {
                         continue;
                     };
                     let r = text.convertRect_toView(rect, Some(area));
+                    let frame = bounds(
+                        pt(r.origin),
+                        size(px(r.size.width as f32), px(r.size.height as f32)),
+                    );
+                    if content.selectable == Some(false) {
+                        // A list marker, maybe: the next text's copy starts
+                        // with it.
+                        *chrome = Some((content.text.to_string(), frame));
+                        continue;
+                    }
                     out.push(Entry {
                         continues: text.continues_text(),
                         view: text.retain(),
+                        marker: marker_of(chrome.take().as_ref(), frame),
                         text: content,
-                        frame: bounds(
-                            pt(r.origin),
-                            size(px(r.size.width as f32), px(r.size.height as f32)),
-                        ),
+                        frame,
                     });
                 } else {
-                    walk(&child, area, out);
+                    walk(&child, area, out, chrome);
                 }
                 runs.push((frame, from..out.len()));
             }
@@ -209,7 +225,7 @@ impl AreaTexts {
             }
         }
         let mut entries = Vec::new();
-        walk(area, area, &mut entries);
+        walk(area, area, &mut entries, &mut None);
         Self {
             area: Some(area.retain()),
             entries,
@@ -305,6 +321,9 @@ struct Selected {
     bounds: Option<Bounds<Points>>,
     /// Only for change detection; the core computes the callback's page bounds.
     origin: Point<Points>,
+    /// The anchor's and the focus's text nodes and offsets
+    /// (`SelectionModel::ends`), which the core places in list items.
+    ends: Option<[(u64, u32); 2]>,
 }
 
 #[derive(Default)]
@@ -419,12 +438,16 @@ define_class!(
 
         #[unsafe(method(copy:))]
         fn copy(&self, _sender: Option<&AnyObject>) {
-            let text = {
+            let (text, html) = {
                 let texts = self.ivars().texts.borrow();
-                self.ivars().model.borrow().text(&*texts)
+                let model = self.ivars().model.borrow();
+                (model.text(&*texts), model.html(&*texts))
             };
-            if !text.is_empty() {
-                crate::system::set_clipboard(&text);
+            // Bold, italic and links go as HTML too, for rich text editors.
+            match html {
+                _ if text.is_empty() => {}
+                Some(html) => crate::system::set_clipboard_html(&text, &html),
+                None => crate::system::set_clipboard(&text),
             }
         }
 
@@ -859,6 +882,17 @@ impl AreaResponder {
         self.clear_selection();
     }
 
+    /// Selects every text (`ref.selectAll()`), as the edit menu's Select
+    /// All does after a long press: with the handles and the edit menu.
+    pub(crate) fn select_everything(&self) {
+        self.hide_menu();
+        self.ivars().touch.set(true);
+        // Taking the first responder ends any other area's selection.
+        self.becomeFirstResponder();
+        // SAFETY: this class's own `selectAll:`, which takes any sender.
+        let _: () = unsafe { msg_send![self, selectAll: std::ptr::null::<AnyObject>()] };
+    }
+
     /// A mount batch was applied: while something is selected, the
     /// texts, highlight and handles follow what changed.
     pub(crate) fn batch_applied(&self) {
@@ -1222,6 +1256,7 @@ impl AreaResponder {
                     text: model.text(&*texts),
                     start: model.start_offset(&*texts),
                     bounds: model.selected_bounds(&*texts),
+                    ends: model.ends(&*texts),
                     origin: texts.area.as_ref().map_or(Point::default(), |area| {
                         pt(area.convertPoint_toView(CGPoint::ZERO, None))
                     }),
@@ -1238,6 +1273,9 @@ impl AreaResponder {
         ];
         if let Some(bounds) = selected.bounds {
             fields.push(("bounds", PayloadValue::Bounds(bounds)));
+        }
+        if let Some(ends) = selected.ends {
+            fields.extend(nsh_core::selection::end_fields(ends));
         }
         // Not borrowed while the handler runs: it may detach the area.
         let control = self.ivars().control.borrow().clone();

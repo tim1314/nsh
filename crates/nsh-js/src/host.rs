@@ -10,7 +10,7 @@ use std::{
 
 use nsh_core::{
     EventKind, EventPayload, NodeId, Op, PayloadValue, TouchPhase, js::Limits,
-    platform::Environment, time::Instant,
+    platform::Environment, selection::ListItemKey, time::Instant,
 };
 use rquickjs::{
     AsyncRuntime, CatchResultExt, Ctx, Function, Module, Persistent, Promise, Value, function::Opt,
@@ -62,6 +62,10 @@ pub(crate) struct Shared {
     /// The core's address (`UrlScheme.url()`).
     pub(crate) system_app_url: RefCell<nsh_core::url_scheme::AppUrlCell>,
     pub(crate) system_data_dir: RefCell<Option<std::path::PathBuf>>,
+    /// Where the app's bundled (`asset:/…`) files are on disk: a packaged
+    /// desktop app's own. `process.run` of an `asset:/…` program resolves
+    /// it through this.
+    pub(crate) system_asset_base: RefCell<Option<nsh_core::image::AssetBase>>,
     pub(crate) system_paths: RefCell<nsh_core::access::TrustedPaths>,
     /// The VM's counts of limited resources for Rust modules (`net`'s
     /// sockets), handed to their calls' `System`.
@@ -618,6 +622,13 @@ impl Host {
                         | EventKind::PressUp,
                         EventPayload::None,
                     ) => payload_object(&cx, &EventPayload::Press(nsh_core::PressEvent::default())),
+                    // A selectable view's `onSelectionChange`: the ends of
+                    // the selection in the list items, each `{ key, offset }`.
+                    (EventKind::SelectionChange, EventPayload::Map(fields))
+                        if fields.iter().any(|(k, _)| *k == "text") =>
+                    {
+                        text_selection(&cx, fields)
+                    }
                     // A video's `onLoad`: `{ duration, size }` of the
                     // platforms' `duration`, `width` and `height`.
                     (EventKind::Load, EventPayload::Map(fields))
@@ -681,6 +692,27 @@ impl Host {
         });
     }
 
+    /// What row `index` of virtual list `list` is called: the key of a
+    /// `List`'s item (`keyExtractor`, else the item's `key` or `id`, else
+    /// its index), where a selection across the list starts and ends
+    /// (`onSelectionChange`'s `anchor` and `focus`).
+    /// [`ListItemKey::NotMine`] for a list that is not the runtime's;
+    /// [`ListItemKey::Failed`] when the list has no key for the row: a
+    /// `keyExtractor` that throws (reported as an uncaught exception) or
+    /// gives neither a string nor a number, a row past the items, or a VM
+    /// that stopped.
+    pub fn list_item_key(&self, list: NodeId, index: u32) -> ListItemKey {
+        self.guarded(Phase::Call, || {
+            self.cx.with(|cx| {
+                crate::list::row_key(cx.as_raw().as_ptr(), list, index).unwrap_or_else(|()| {
+                    self.report::<()>(&cx, Err(rquickjs::Error::Exception));
+                    ListItemKey::Failed
+                })
+            })
+        })
+        .unwrap_or(ListItemKey::Failed)
+    }
+
     /// Resolves the promises of finished (or interrupted) native animations.
     pub fn animations_finished(&self, finished: &[nsh_core::animation::Finished]) {
         self.guarded(Phase::Call, || {
@@ -729,6 +761,13 @@ impl Host {
     ) {
         *self.shared.system_access.borrow_mut() = access;
         *self.shared.system_data_dir.borrow_mut() = data_dir;
+    }
+
+    /// Sets where the app's bundled (`asset:/…`) files are on disk: a
+    /// packaged desktop app's own, beside the running runner (`process.run`
+    /// of an `asset:/…` program resolves it through this).
+    pub fn set_system_asset_base(&self, base: Option<nsh_core::image::AssetBase>) {
+        *self.shared.system_asset_base.borrow_mut() = base;
     }
 
     /// Sets trusted application and home directory anchors for manifest grants.
@@ -1141,6 +1180,18 @@ impl Host {
         });
     }
 
+    /// Sets what `appInfo()` reports for a bundle that came from a verified
+    /// package: the app as its signed header names it. Its known fields
+    /// (`id`, `name`, `version`, `build`) win over what the build wrote into
+    /// the bundle, which a bundle signed again under a new build number
+    /// still carries; `development` stays the build's. Call before
+    /// evaluating the bundle, and only for a verified package.
+    pub fn set_package_app_info(&self, info: nsh_core::platform::AppInfo) {
+        self.cx.with(|cx| {
+            crate::env::set_package_app_info(cx.as_raw().as_ptr(), info);
+        });
+    }
+
     /// True if JS asked for a display frame (`requestAnimationFrame`).
     pub fn wants_frame(&self) -> bool {
         !self.shared.frames.borrow().is_empty()
@@ -1298,6 +1349,32 @@ fn grant_user_files(raw: *mut qjs::JSContext, event: EventKind, payload: &EventP
         _ => return,
     };
     nsh_core::runtime::grant_user_files(&crate::dom::shared(raw).system_locals, uris);
+}
+
+/// A selectable view's `onSelectionChange` event: the payload's fields,
+/// the ends' keys and offsets ([`nsh_core::selection::ITEM_FIELDS`]) as
+/// `anchor` and `focus` objects (`{ key, offset }`).
+fn text_selection<'js>(
+    cx: &Ctx<'js>,
+    fields: &[(&'static str, nsh_core::PayloadValue)],
+) -> rquickjs::Result<Value<'js>> {
+    let ends = nsh_core::selection::ITEM_FIELDS;
+    let obj = rquickjs::Object::new(cx.clone())?;
+    for (key, value) in fields {
+        if !ends.iter().any(|(k, o)| key == k || key == o) {
+            obj.set(*key, payload_value(cx, value)?)?;
+        }
+    }
+    let field = |name: &str| fields.iter().find(|(k, _)| *k == name).map(|(_, v)| v);
+    for ((key, offset), name) in ends.into_iter().zip(["anchor", "focus"]) {
+        if let (Some(key), Some(offset)) = (field(key), field(offset)) {
+            let end = rquickjs::Object::new(cx.clone())?;
+            end.set("key", payload_value(cx, key)?)?;
+            end.set("offset", payload_value(cx, offset)?)?;
+            obj.set(name, end)?;
+        }
+    }
+    Ok(obj.into_value())
 }
 
 /// The JS object handed to event handlers.
@@ -1586,6 +1663,22 @@ fn payload_object<'js>(cx: &Ctx<'js>, payload: &EventPayload) -> rquickjs::Resul
                 o.set("pressure", p.pressure)?;
                 o.set("tiltX", p.tilt_x)?;
                 o.set("tiltY", p.tilt_y)?;
+                o.set("eraser", p.eraser)?;
+                o.set("barrel", p.barrel)?;
+                let coalesced = rquickjs::Array::new(cx.clone())?;
+                for (j, c) in p.coalesced.iter().enumerate() {
+                    let s = rquickjs::Object::new(cx.clone())?;
+                    s.set("pageX", c.page.x.0)?;
+                    s.set("pageY", c.page.y.0)?;
+                    s.set("locationX", c.location.x.0)?;
+                    s.set("locationY", c.location.y.0)?;
+                    s.set("pressure", c.pressure)?;
+                    s.set("tiltX", c.tilt_x)?;
+                    s.set("tiltY", c.tilt_y)?;
+                    s.set("timestamp", c.timestamp)?;
+                    coalesced.set(j, s)?;
+                }
+                o.set("coalesced", coalesced)?;
                 o.set("timestamp", touch.timestamp)?;
                 points.set(i, o)?;
             }
@@ -3124,13 +3217,24 @@ const report = (v) => text(String(v));
                 if (({}).constructor !== Object || [].toString() !== "") throw new Error();
             });
             attempt(() => { "use strict"; Object.prototype.toString = null; });
+            // Functions take an own `constructor` (libraries such as axios copy
+            // a prototype's members onto a function), while the shared one
+            // stays blocked.
+            attempt(() => {
+                "use strict";
+                const f = function () {};
+                f.constructor = Object;
+                if (f.constructor !== Object || (function () {}).constructor === Object) throw new Error();
+            });
+            attempt(() => { "use strict"; Function.prototype.constructor = Object; });
+            attempt(() => Object.getPrototypeOf(function () {}).constructor("return 1")());
             report(results.join(","));
             "#))
         .unwrap();
         assert_eq!(
             reported(host),
             [
-                "ReferenceError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,ran,ran,ran,TypeError"
+                "ReferenceError,TypeError,TypeError,TypeError,TypeError,TypeError,TypeError,ran,ran,ran,TypeError,ran,TypeError,TypeError"
             ]
         );
     }

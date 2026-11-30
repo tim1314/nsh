@@ -5,7 +5,11 @@ use std::rc::Rc;
 use nsh_core::{
     ResizeMode,
     color::Hsla,
-    element::{Reactive, Renderer, StyleRefinement},
+    desktop::MenuRole,
+    element::{
+        InContext, Reactive, Renderer, StyleRefinement,
+        desktop::{MenuItem, popup_menu_at},
+    },
     geometry::{DefiniteLength, Length},
     keymap::Modifiers,
     prelude::*,
@@ -64,6 +68,17 @@ pub struct TextViewProps {
     /// it), while anchors in the document (`#…`) are only reported.
     #[prop(default)]
     pub links: Prop<TextViewLinks>,
+    /// The items of the menu a right click opens on the desktops, in
+    /// order. Built in: `{ id: "openLink" }` (does what a press on the link
+    /// does) and `{ id: "copyLink" }` (copies its URL), shown over a link;
+    /// `{ id: "copy" }`, the platform's Copy of the selection. Other ids are
+    /// the app's, shown everywhere in the view. Every choice is reported
+    /// (`onContextMenuSelect`). A `label` replaces a built-in item's own.
+    /// The default is the link's two items; `[]` leaves every right click
+    /// to the platform. Whether the text outside links listens (an item
+    /// that is not a link's) is read when the view is made.
+    #[prop(default = default_context_menu())]
+    pub context_menu: Prop<Vec<TextViewMenuItem>>,
     /// Whether code blocks show the scroll indicator of their horizontal
     /// scroll view (default true).
     #[prop(default = true)]
@@ -107,8 +122,29 @@ pub struct TextViewProps {
     /// size, at most as wide as the text; in a line of text, the size it
     /// asks for, else three quarters of a line tall. A press on an image in
     /// a link reports the link (`onLinkPress`), on another the image
-    /// (`onImagePress`).
-    pub render_image: Prop<Option<Renderer<Image>>>,
+    /// (`onImagePress`). Beside the image it gets what surrounds it: the
+    /// link it is in (`context.link`), to draw a linked image as a link.
+    pub render_image: Prop<Option<Renderer<InContext<Image, TextViewImageContext>>>>,
+}
+
+/// What surrounds an image of a [`TextView`]'s document, beside the image
+/// its `renderImage` gets.
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct TextViewImageContext {
+    /// The link the image is in (`[![alt](src)](url)`): the one a press on
+    /// the image reports (`onLinkPress`). None for an image outside links.
+    pub link: Option<TextViewImageLink>,
+}
+
+/// The link around an image of a [`TextView`] ([`TextViewImageContext`]).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct TextViewImageLink {
+    /// The link's URL.
+    pub url: SharedString,
+    /// The link's title (`[..](url "title")`), if it has one.
+    pub title: Option<SharedString>,
 }
 
 /// A formula of a [`TextView`]'s document, for its `renderMath`.
@@ -118,6 +154,66 @@ pub struct TextViewMath {
     pub tex: SharedString,
     /// A block of its own (`$$…$$`), not inside text.
     pub display: bool,
+}
+
+/// The items of a [`TextView`]'s context menu by default: the link's.
+fn default_context_menu() -> Vec<TextViewMenuItem> {
+    vec![
+        TextViewMenuItem::new(TextViewMenuItem::OPEN_LINK),
+        TextViewMenuItem::new(TextViewMenuItem::COPY_LINK),
+    ]
+}
+
+/// An item of a [`TextView`]'s context menu (`contextMenu`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct TextViewMenuItem {
+    /// Which it is: `"openLink"`, `"copyLink"` and `"copy"` are built in,
+    /// other ids are the app's.
+    pub id: SharedString,
+    /// What it shows; a built-in item has its own.
+    #[prop(skip_none)]
+    pub label: Option<SharedString>,
+}
+
+impl TextViewMenuItem {
+    /// Opens the link as a press on it does (`onLinkPress`, and `links`).
+    pub const OPEN_LINK: &str = "openLink";
+    /// Copies the link's URL.
+    pub const COPY_LINK: &str = "copyLink";
+    /// The platform's Copy of the selection.
+    pub const COPY: &str = "copy";
+
+    /// Item `id`.
+    pub fn new(id: impl Into<SharedString>) -> Self {
+        Self {
+            id: id.into(),
+            label: None,
+        }
+    }
+
+    /// Showing `label`.
+    pub fn with_label(mut self, label: impl Into<SharedString>) -> Self {
+        self.label = Some(label.into());
+        self
+    }
+
+    /// Whether it is one of the link's built-in items.
+    fn of_link(&self) -> bool {
+        self.id == Self::OPEN_LINK || self.id == Self::COPY_LINK
+    }
+}
+
+/// An item of a [`TextView`]'s context menu was chosen
+/// (`onContextMenuSelect`).
+#[derive(Debug, Clone, Default, PartialEq, JsObject)]
+#[non_exhaustive]
+pub struct TextViewContextMenuSelectEvent {
+    /// The item's id.
+    pub id: SharedString,
+    /// The URL of the link the menu was opened on, none outside links.
+    #[prop(skip_none)]
+    pub url: Option<SharedString>,
 }
 
 /// What a press on a link of a [`TextView`] does (`links`).
@@ -161,6 +257,10 @@ pub enum TextViewEvent {
     /// view's selection is the one there is, and it reports it.
     #[args(event)]
     SelectionChange(TextViewSelectionEvent),
+    /// An item of the context menu was chosen (after a built-in one did
+    /// its part): its id, and the link's URL when it was opened on one.
+    #[args(event)]
+    ContextMenuSelect(TextViewContextMenuSelectEvent),
 }
 
 /// The methods of a [`TextView`]'s ref.
@@ -357,7 +457,16 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
         props,
         reported: reported.clone(),
     });
+    // The text outside links listens only when the items have some for it:
+    // without a listener the platform's own menu shows there.
+    let text_menu = context_menu(
+        &props.context_menu.get_untracked(),
+        None,
+        cx,
+        TextViewLinks::Report,
+    );
     view()
+        .when_some(text_menu, |v, menu| v.on_context_menu(menu))
         .flex_col()
         .gap(px(BLOCK_GAP))
         .text_size(px(BODY_SIZE))
@@ -522,7 +631,7 @@ struct Cx {
     code_block_actions: Vec<TextViewCodeAction>,
     render_table_actions: Option<Renderer<Table>>,
     render_math: Option<Renderer<TextViewMath>>,
-    render_image: Option<Renderer<Image>>,
+    render_image: Option<Renderer<InContext<Image, TextViewImageContext>>>,
     plugins: Rc<MarkdownPlugins>,
     /// Set when the formula typesetter finished loading (`formula.rs`).
     math_loaded: Signal<bool>,
@@ -543,6 +652,7 @@ struct Cx {
     link: std::cell::RefCell<Option<LinkTo>>,
     highlighter: Option<CodeHighlighter>,
     links: TextViewLinks,
+    context_menu: Vec<TextViewMenuItem>,
     scope: Scope<TextViewEvent>,
 }
 
@@ -577,6 +687,7 @@ impl Cx {
             line: std::cell::Cell::new(BODY_SIZE * BODY_LINE),
             link: std::cell::RefCell::new(None),
             links: props.links.get(),
+            context_menu: props.context_menu.get(),
             scope,
         }
     }
@@ -593,17 +704,16 @@ impl Cx {
     /// the app when `links` says so.
     fn link_press(&self, url: SharedString) -> impl Fn(&PressEvent) + Clone + 'static {
         let (scope, links) = (self.scope, self.links);
-        move |press: &PressEvent| {
-            scope.emit(TextViewEvent::LinkPress(TextViewLinkPressEvent {
-                url: url.clone(),
-                modifiers: press.modifiers,
-            }));
-            if links == TextViewLinks::Open && !url.starts_with('#') {
-                // Whether it opened is the platform's to show; a refused
-                // URL or capability is logged.
-                drop(open_url(url.to_string()));
-            }
-        }
+        move |press: &PressEvent| press_link(scope, links, &url, press.modifiers)
+    }
+
+    /// The context menu of a link to `url` (none outside links), when its
+    /// items have any for it.
+    fn link_menu(
+        &self,
+        url: Option<SharedString>,
+    ) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+        context_menu(&self.context_menu, url, self.scope, self.links)
     }
 
     /// Marks generated document chrome (list markers, task boxes, alert
@@ -1382,8 +1492,10 @@ impl Cx {
             |glyph: &'static str| crate::terminal::glyph_column(glyph, move || theme().border);
         let last_row = table.rows.len();
         let mut lines = vec![ruled(['┌', '┬', '┐'])];
+        // Row 0 is the header's, when there is one.
+        let headless = usize::from(table.head.is_empty());
         let rows = std::iter::once(&table.head).chain(&table.rows);
-        for (r, cells) in rows.enumerate() {
+        for (r, cells) in rows.enumerate().skip(headless) {
             let head = r == 0;
             let row_parts: &[Part] = if head {
                 &[Part::TableRow, Part::TableHead]
@@ -1550,10 +1662,12 @@ impl Cx {
             .collect::<Vec<_>>()
             .join(" ");
         let mut grid = Vec::with_capacity((columns + 1) * (last_row + 1));
+        // Row 0 is the header's, when there is one.
+        let headless = usize::from(table.head.is_empty());
         let rows = std::iter::once(&table.head).chain(&table.rows);
-        for (r, cells) in rows.enumerate() {
+        for (r, cells) in rows.enumerate().skip(headless) {
             let head = r == 0;
-            let line = i16::try_from(r + 1).unwrap_or(i16::MAX);
+            let line = i16::try_from(r + 1 - headless).unwrap_or(i16::MAX);
             let row_parts: &[Part] = if head {
                 &[Part::TableRow, Part::TableHead]
             } else {
@@ -1852,6 +1966,9 @@ impl Cx {
                     // draws its characters as an `<a href>`), as a `Link`
                     // carries its `href`.
                     .__link_href(Reactive::Static(Some(url.clone())))
+                    .when_some(self.link_menu(Some(url.clone())), |t, menu| {
+                        t.on_context_menu(menu)
+                    })
                     .on_press(self.link_press(url));
                 self.part(el, Part::Link).into_element()
             }
@@ -1970,6 +2087,11 @@ impl Cx {
         let scope = self.scope;
         let pressed = image.clone();
         let is_link = link.is_some();
+        let context = TextViewImageContext {
+            link: link
+                .clone()
+                .map(|(url, title)| TextViewImageLink { url, title }),
+        };
         // Where the link goes, on the image that takes its press (below
         // it: the image's own title, a tooltip, shows above), as on a link
         // of text.
@@ -1992,7 +2114,7 @@ impl Cx {
             AccessibilityRole::ImageButton
         };
         if let Some(render) = &self.render_image {
-            let el = render.render(format!("image:{key}"), image.clone());
+            let el = render.render(format!("image:{key}"), InContext(image.clone(), context));
             return match press {
                 Some(press) => view()
                     .role(role)
@@ -2011,10 +2133,17 @@ impl Cx {
                 None => el.into_element(),
             };
         }
+        // A source no image loads from (an email's `cid:` part the app
+        // did not resolve) shows its alt text, not a blank box its size.
+        if !loadable(&image.src) {
+            return alt_text(image.alt.clone());
+        }
         // A terminal draws the picture as the desktops do (in half
         // blocks or with kitty graphics); one that cannot shows its alt text
         // in brackets in its box instead.
         let (width, height) = (image.width, image.height);
+        // It failed to load: it takes no room, and its alt text shows.
+        let failed = signal(false);
         // Its natural size (a pixel a point, as a browser takes it), once
         // known, for what its own size leaves to its aspect ratio.
         let natural = signal(None::<Size<Points>>);
@@ -2041,6 +2170,7 @@ impl Cx {
                 .map(|s| s.width / s.height)
         };
         let el = nsh_core::element::image(image.src.clone())
+            .on_error(move |_: &str| failed.set(true))
             .object_fit(ResizeMode::Contain)
             .label(SharedString::from(image.alt.clone()))
             .when_some(image.title.clone(), |el, title| el.hint(title));
@@ -2057,6 +2187,9 @@ impl Cx {
                     _ => None,
                 };
                 let box_width = move || -> Length {
+                    if failed.get() {
+                        return Length::Auto;
+                    }
                     match (width, height) {
                         (Some(w), _) => DefiniteLength::from(w).into(),
                         (None, Some(ImageLength::Points(h))) => {
@@ -2067,31 +2200,36 @@ impl Cx {
                 };
                 let el = el
                     .rounded(px(8.0))
-                    .w_full()
+                    .w(move || -> Length {
+                        match failed.get() {
+                            true => px(0.0).into(),
+                            false => relative(1.0).into(),
+                        }
+                    })
                     .aspect_ratio(move || ratio.or_else(aspect).unwrap_or(1.0));
                 let el = match press {
                     Some(press) => el.role(role).on_press(press),
                     None => el.role(AccessibilityRole::Image),
                 };
                 let el = el.when_some(hint, |el, hint| el.tooltip(hint));
+                let alt = image.alt.clone();
                 return view()
                     .w(box_width)
                     .max_w(relative(1.0))
                     .child(self.part(el, Part::Image))
+                    .child(when(failed, move || alt_text(alt.clone())))
                     .into_element();
             }
             // In a line of text: its size, else as tall as most of the
             // line, as gpui-kit's text flow sizes images.
             ImageFlow::Inline(line) => {
-                let size = move || inline_image_size(width, height, aspect(), line);
-                // An attachment sits on the baseline; moved down (drawing
-                // only) so its middle is the middle of the lowercase
-                // letters, about 0.35 em above the baseline: centered on
-                // the line. The text's size is its line's over 1.7.
-                let em = line / 1.7;
+                let size = move || match failed.get() {
+                    true => Size::new(px(0.0), px(0.0)),
+                    false => inline_image_size(width, height, aspect(), line),
+                };
                 el.w(move || size().width)
                     .h(move || size().height)
-                    .translate_y(move || size().height / 2.0 - px(0.35 * em))
+                    .translate_y(move || inline_image_shift(size().height, line))
             }
         };
         let el = match press {
@@ -2099,12 +2237,124 @@ impl Cx {
             None => el.role(AccessibilityRole::Image),
         };
         let el = el.when_some(hint, |el, hint| el.tooltip(hint));
-        self.part(el, Part::Image).into_element()
+        let alt = image.alt.clone();
+        view()
+            .flex_row()
+            .child(self.part(el, Part::Image))
+            .child(when(failed, move || alt_text(alt.clone())))
+            .into_element()
     }
+}
+
+/// Whether an image may load from `src`: not from a part of an email
+/// (`cid:`, `mid:`, RFC 2392), which only the app that has the email can
+/// resolve (to a `data:` URL, or with its own `renderImage`).
+fn loadable(src: &str) -> bool {
+    let scheme = src.trim_start().split_once(':').map(|(s, _)| s);
+    !scheme.is_some_and(|s| s.eq_ignore_ascii_case("cid") || s.eq_ignore_ascii_case("mid"))
+}
+
+/// An image's alt text, in its place when the image cannot show: as much
+/// room as its text, none when it has none.
+fn alt_text(alt: String) -> AnyElement {
+    match alt.trim().is_empty() {
+        true => view().into_element(),
+        false => text(alt)
+            .text_color(move || theme().muted_foreground)
+            .into_element(),
+    }
+}
+
+/// How far an image `height` tall in text with lines `line` tall is moved
+/// down (drawing only) from the baseline it sits on. One as tall as the
+/// line or less: its middle on the middle of the lowercase letters (about
+/// 0.35 em above the baseline; the text's size is its line's over 1.7),
+/// centered on the line. A taller one (a picture on a line of its own)
+/// stays as low as a line-tall one: its bottom near the line's, as a
+/// browser's, not half its height below the room the line made for it.
+fn inline_image_shift(height: Points, line: f32) -> Points {
+    let em = line / 1.7;
+    height.min(px(line)) / 2.0 - px(0.35 * em)
 }
 
 /// A link's URL and title.
 type LinkTo = (SharedString, Option<SharedString>);
+
+/// A press on the link to `url`: reported, and opened outside the app
+/// when `links` says so.
+fn press_link(
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+    url: &SharedString,
+    modifiers: Modifiers,
+) {
+    scope.emit(TextViewEvent::LinkPress(TextViewLinkPressEvent {
+        url: url.clone(),
+        modifiers,
+    }));
+    if links == TextViewLinks::Open && !url.starts_with('#') {
+        // Whether it opened is the platform's to show; a refused URL or
+        // capability is logged.
+        drop(open_url(url.to_string()));
+    }
+}
+
+/// What a right click shows of `items`: over the link to `url`, every
+/// item; outside links, all but the link's. None when that is nothing, so
+/// the platform's own menu shows.
+fn context_menu(
+    items: &[TextViewMenuItem],
+    url: Option<SharedString>,
+    scope: Scope<TextViewEvent>,
+    links: TextViewLinks,
+) -> Option<impl Fn(&ContextMenuEvent) + Clone + 'static> {
+    let items: Vec<TextViewMenuItem> = items
+        .iter()
+        .filter(|item| url.is_some() || !item.of_link())
+        .cloned()
+        .collect();
+    if items.is_empty() {
+        return None;
+    }
+    Some(move |e: &ContextMenuEvent| {
+        let menu = items
+            .iter()
+            .map(|item| {
+                let id = item.id.clone();
+                let url = url.clone();
+                let chosen = move || {
+                    match (&*id, &url) {
+                        (TextViewMenuItem::OPEN_LINK, Some(url)) => {
+                            press_link(scope, links, url, Modifiers::default())
+                        }
+                        (TextViewMenuItem::COPY_LINK, Some(url)) => {
+                            drop(set_clipboard(url.to_string()))
+                        }
+                        _ => {}
+                    }
+                    scope.emit(TextViewEvent::ContextMenuSelect(
+                        TextViewContextMenuSelectEvent {
+                            id: id.clone(),
+                            url: url.clone(),
+                        },
+                    ));
+                };
+                let entry = match &*item.id {
+                    TextViewMenuItem::OPEN_LINK => MenuItem::new("Open Link"),
+                    TextViewMenuItem::COPY_LINK => MenuItem::new("Copy Link"),
+                    TextViewMenuItem::COPY => MenuItem::role(MenuRole::Copy),
+                    other => MenuItem::new(other),
+                };
+                let entry = match &item.label {
+                    Some(label) => entry.label(label.to_string()),
+                    None => entry,
+                };
+                entry.on_select(chosen)
+            })
+            .collect();
+        drop(popup_menu_at(menu, e.page_position));
+    })
+}
 
 /// A link's URL and title, borrowed from its document.
 type LinkRef<'a> = (&'a str, Option<&'a str>);
@@ -2719,6 +2969,32 @@ mod tests {
         );
     }
 
+    /// An inline image as tall as its line or less is centered on it; a
+    /// taller one (a 300pt picture after a `<br>`) is not moved down half
+    /// its height, which left a blank as tall above it.
+    #[test]
+    fn a_tall_inline_image_is_not_moved_down_half_its_height() {
+        let line = 25.5;
+        let em = line / 1.7;
+        let close = |a: Points, b: f32| (a.0 - b).abs() < 1e-3;
+        assert!(close(inline_image_shift(px(10.0), line), 5.0 - 0.35 * em));
+        let at_line = 12.75 - 0.35 * em;
+        assert!(close(inline_image_shift(px(line), line), at_line));
+        assert!(close(inline_image_shift(px(300.0), line), at_line));
+    }
+
+    /// An email's `cid:` / `mid:` parts never load: their images show
+    /// their alt text instead of a blank box their size.
+    #[test]
+    fn email_part_images_are_not_loadable() {
+        assert!(!loadable("cid:logo@example.com"));
+        assert!(!loadable(" CID:logo"));
+        assert!(!loadable("mid:a@b/c"));
+        assert!(loadable("https://example.com/a.png"));
+        assert!(loadable("data:image/png;base64,AAAA"));
+        assert!(loadable("images/cid.png"));
+    }
+
     /// Render props take closures of the value they render, events their
     /// data, as the setters of other props take their values (built, not
     /// run: an element is made in a component's reactive scope; the core's
@@ -2729,7 +3005,11 @@ mod tests {
             text_view()
                 .markdown("# Title")
                 .selectable(true)
-                .render_image(|image: &Image| text(image.alt.clone()))
+                .render_image(
+                    |InContext(image, _): &InContext<Image, TextViewImageContext>| {
+                        text(image.alt.clone())
+                    },
+                )
                 .render_code_block(|code: &CodeBlock| text(code.code.clone()))
                 .on_link_press(|_event: &TextViewLinkPressEvent| {})
                 .into_element()

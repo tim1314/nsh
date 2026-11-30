@@ -54,6 +54,9 @@ enum Message {
     /// A function the app runs on the main thread
     /// ([`MountSink::run_on_main_thread`]), after the batches before it.
     Run(MainThreadTask),
+    /// The engine laid root `id` out at a size ([`MountSink::root_resized`]),
+    /// after the batch that came of it.
+    RootResized(NodeId, Size<Points>),
 }
 
 thread_local! {
@@ -112,6 +115,10 @@ impl MountSink for Sink {
     fn run_on_main_thread(&self, task: MainThreadTask) {
         self.send(Message::Run(task));
     }
+
+    fn root_resized(&self, id: NodeId, size: Size<Points>) {
+        self.send(Message::RootResized(id, size));
+    }
 }
 
 /// Called when the app reports a fatal error (development hosts show it).
@@ -134,6 +141,9 @@ pub(crate) struct Surface {
     /// What the main window keeps: its attributes, its state's
     /// bookkeeping ([`crate::window`]).
     pub(crate) main_window: RefCell<crate::window::MainWindow>,
+    /// The surface is [`crate::run_app`]'s: the standalone app's, filling a
+    /// window of its own, not one embedded in another app's.
+    pub(crate) standalone: Cell<bool>,
     /// The view the screen reader's focus is on while the keyboard focus
     /// is elsewhere ([`crate::access::focus`]).
     pub(crate) reader_focus: RefCell<glib::WeakRef<NshView>>,
@@ -212,6 +222,8 @@ pub(crate) struct Surface {
     /// The performance monitor, while it measures ([`crate::fps`]).
     fps: RefCell<Option<Rc<crate::fps::Fps>>>,
     pub(crate) fps_overlay: RefCell<glib::WeakRef<gtk::Overlay>>,
+    /// The GPU views and their render thread ([`crate::gpu`]).
+    pub(crate) gpu: RefCell<crate::gpu::SurfaceGpu>,
 }
 
 /// A per-frame callback ([`Surface::add_frame_callback`]): gets the frame
@@ -271,6 +283,7 @@ impl Surface {
             nav: RefCell::default(),
             windows: RefCell::default(),
             main_window: RefCell::default(),
+            standalone: Cell::new(false),
             reader_focus: RefCell::default(),
             input: Default::default(),
             file_drop: Default::default(),
@@ -306,6 +319,7 @@ impl Surface {
             selection: Default::default(),
             fps: RefCell::new(None),
             fps_overlay: RefCell::default(),
+            gpu: RefCell::default(),
         });
         SURFACES.with(|s| s.borrow_mut().insert(key, Rc::downgrade(&surface)));
         let weak = Rc::downgrade(&surface);
@@ -315,8 +329,16 @@ impl Surface {
             }
         });
         reveal_on_frames(root.upcast_ref());
-        root.connect_realize(|root| {
+        // GPU views that came into sight are drawn in the frame that shows them.
+        let weak = Rc::downgrade(&surface);
+        root.connect_realize(move |root| {
             if let Some(clock) = root.frame_clock() {
+                let weak = weak.clone();
+                clock.connect_layout(move |_| {
+                    if let Some(surface) = weak.upgrade() {
+                        crate::gpu::reveal(&surface);
+                    }
+                });
                 crate::fps::log_first_frame(&clock);
             }
         });
@@ -369,13 +391,11 @@ impl Surface {
     }
 
     /// Its key ([`Surface::by_key`]).
-    #[cfg(feature = "dev")]
     pub(crate) fn key(&self) -> u64 {
         self.key
     }
 
     /// The surface `key` names, while it exists.
-    #[cfg(feature = "dev")]
     pub(crate) fn by_key(key: u64) -> Option<Rc<Surface>> {
         SURFACES.with(|s| s.borrow().get(&key).and_then(Weak::upgrade))
     }
@@ -603,7 +623,12 @@ impl Surface {
                         f();
                     }
                 }
-                Message::Run(task) => task.run(),
+                // A module's main-thread function: this surface is current
+                // while it runs (`crate::native_view`, `crate::presenting_window`).
+                Message::Run(task) => {
+                    crate::presenting::run_for(Rc::downgrade(self), || task.run())
+                }
+                Message::RootResized(id, size) => crate::window::laid_out(self, id, size),
             }
         }
         if applied {
@@ -649,11 +674,13 @@ impl Surface {
             anim.write(&self.mounter.borrow());
             let mut moved = Vec::new();
             anim.write_components(
-                |id| crate::native::has_component(self, id),
+                |id| crate::native::has_component(self, id) || crate::gpu::has(self, id),
                 |id, name, value| moved.push((id, std::sync::Arc::<str>::from(name), value)),
             );
             (std::mem::take(&mut anim.finished), moved)
         };
+        let mut moved = moved;
+        crate::gpu::animated(self, &mut moved);
         // No surface state borrowed while the app's components run.
         crate::native::component_animated(self, moved);
         crate::scroll::pin_animated_sticky(self);

@@ -722,8 +722,9 @@ pub struct ViewStyle {
     pub transform: Transform,
     /// `tintColor`: recolors an image's opaque pixels.
     pub tint_color: Option<Color>,
-    /// `accentColor`: the color a system control shows its state in (a
-    /// switch's track when on); the control's own when `None`.
+    /// `accentColor`: the color a system control shows its state in, which
+    /// a native component gets as its `accentColor` prop (a system switch's
+    /// track when on, for example); the control's own when `None`.
     pub accent_color: Option<Color>,
     /// Android's material shadow: the node's `android={{ elevation }}` prop,
     /// not a style.
@@ -760,6 +761,12 @@ pub struct ViewStyle {
     pub transition: Option<Transition>,
     /// `animation*`: a keyframe animation runs.
     pub animation: Option<KeyframeAnimation>,
+    /// In a terminal, the layout gave the view one row of its
+    /// accessibility label in place of its content (an icon button whose
+    /// icon a terminal leaves out): the platform draws the label there, and
+    /// on no other view. Not a style: the core sets it at mount time,
+    /// always `false` off a terminal.
+    pub shows_label: bool,
 }
 
 /// `transformOrigin`: the point transforms rotate and scale around.
@@ -1096,6 +1103,7 @@ impl ViewStyle {
         cursor: Cursor::Auto,
         transition: None,
         animation: None,
+        shows_label: false,
     };
 }
 
@@ -1922,7 +1930,7 @@ style_keys! {
     BorderStyle = "borderStyle": View "\"solid\" | \"dashed\" | \"dotted\" | \"none\" | \"hidden\"" "`none` and `hidden`: no border whatever the widths (they take no space).",
     BorderCurve = "borderCurve": View "\"circular\" | \"continuous\"" "`continuous`: corners whose curvature eases into the edges (iOS app icons).",
     TintColor = "tintColor": Image "ColorValue" "Recolors a template image.",
-    AccentColor = "accentColor": View "ColorValue" "CSS's `accent-color`: the color a system control shows its state in (`accent-*`), a switch's track when on; the control's own color when unset. Set on the control itself (not inherited).",
+    AccentColor = "accentColor": View "ColorValue" "CSS's `accent-color`: the color a system control shows its state in (`accent-*`), which a native component gets as its `accentColor` prop, such as a system switch's track when on; the control's own color when unset. Set on the control itself (not inherited).",
     ObjectFit = "objectFit": View "\"fill\" | \"contain\" | \"cover\" | \"none\" | \"scale-down\"" "CSS's `object-fit`: how an image or a video fits its box. Images cover it by default, videos are contained in it.",
     ObjectPosition = "objectPosition": Image "string" "Where the image sits in its box once `objectFit` has sized it, as CSS's `object-position`: keywords, percentages and lengths (`\"top\"`, `\"left bottom\"`, `\"25% 75%\"`, `\"right 10px bottom 20%\"`). A covering image is cropped around it. Default the center.",
     BackfaceVisibility = "backfaceVisibility": View "\"visible\" | \"hidden\"" "`\"hidden\"`: invisible while turned away (3D rotations).",

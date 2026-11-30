@@ -57,10 +57,12 @@ type TestModel = Arc<std::sync::Mutex<Option<Arc<nsh_testing::agent::Model>>>>;
 
 /// Forwards mount batches and errors from the engine thread to the main
 /// thread.
+#[derive(Clone)]
 struct MainThreadSink {
     mounter: SharedMounter,
     on_error: SharedErrorHandler,
     on_hot_failed: SharedHandler,
+    standalone: bool,
     #[cfg(feature = "dev")]
     test_model: TestModel,
 }
@@ -80,6 +82,19 @@ impl MountSink for MainThreadSink {
         });
     }
 
+    fn resized(&self, size: Size<Points>) {
+        if self.standalone {
+            // A resize can settle without emitting any new frames.
+            let mounter = self.mounter.clone();
+            DispatchQueue::main().exec_async(move || {
+                let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
+                if let Some(mounter) = mounter.get(mtm).borrow_mut().as_mut() {
+                    mounter.resized(size);
+                }
+            });
+        }
+    }
+
     fn request_frame(&self) {
         let mounter = self.mounter.clone();
         DispatchQueue::main().exec_async(move || {
@@ -94,13 +109,7 @@ impl MountSink for MainThreadSink {
         let mounter = self.mounter.clone();
         // The main queue is serial: after the batches submitted before it.
         DispatchQueue::main().exec_async(move || {
-            let mtm = MainThreadMarker::new().expect("main queue runs on the main thread");
-            let root = mounter
-                .get(mtm)
-                .borrow()
-                .as_ref()
-                .and_then(|mounter| mounter.ui_view(nsh_core::ROOT_ID));
-            crate::presenting::run_for(root, || task.run());
+            crate::presenting::run_for(mounter, || task.run());
         });
     }
 
@@ -601,15 +610,11 @@ impl RootView {
             // Drawings replayed into Core Graphics bitmaps
             // ([`crate::canvas::Offscreen`]).
             canvas_render: true,
-            // `UIActivityViewController` (`crate::share`).
-            share: true,
             // `UIApplication.openSettingsURLString`. A Mac has no settings
             // page of an iPhone or iPad app's own: Mac Catalyst and an iOS
             // app running on a Mac ("Designed for iPad") report none.
             app_settings: !cfg!(target_abi = "macabi")
                 && !objc2_foundation::NSProcessInfo::processInfo().isiOSAppOnMac(),
-            // `ASWebAuthenticationSession` (`crate::auth_session`).
-            auth_session: true,
             // The notification center.
             notifications: true,
             // AVAudioEngine and AVPlayer.
@@ -1038,6 +1043,7 @@ impl RootView {
             mounter: mounter.clone(),
             on_error: self.ivars().on_error.clone(),
             on_hot_failed: self.ivars().on_hot_failed.clone(),
+            standalone: crate::app::RootController::for_surface(self).is_some(),
             #[cfg(feature = "dev")]
             test_model: self.ivars().test_model.clone(),
         };
@@ -1047,6 +1053,7 @@ impl RootView {
         let tokens = self.ivars().host_tokens.borrow().clone();
         let links = std::mem::take(&mut *self.ivars().url_schemes.borrow_mut());
         let fonts = self.ivars().fonts.borrow().clone();
+        let errors = sink.clone();
         let engine = match Engine::start_with(config, CoreTextEngine::default, sink, |control| {
             if tokens.is_some() {
                 control.set_tokens(tokens);
@@ -1059,7 +1066,11 @@ impl RootView {
             }
         }) {
             Ok(engine) => engine,
-            Err(err) => return log::error!("failed to start the engine: {err}"),
+            Err(err) => {
+                let message = format!("failed to start the engine: {err}");
+                log::error!("{message}");
+                return errors.report_error(&message);
+            }
         };
         // The test moves its clock through the engine.
         #[cfg(feature = "dev")]

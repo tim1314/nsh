@@ -81,18 +81,20 @@ use objc2_app_kit::{
     NSControlTextEditingDelegate, NSDragOperation, NSDraggingInfo, NSEvent, NSEventModifierFlags,
     NSEventPhase, NSEventType, NSFocusRingType, NSFontAttributeName,
     NSForegroundColorAttributeName, NSGestureRecognizer, NSGestureRecognizerState, NSLineBreakMode,
-    NSMutableParagraphStyle, NSParagraphStyleAttributeName, NSPasteboard, NSResponder,
-    NSScrollElasticity, NSScrollView, NSSecureTextField, NSSecureTextFieldCell, NSSpellChecker,
-    NSText, NSTextAlignment, NSTextDelegate, NSTextField, NSTextFieldCell, NSTextFieldDelegate,
-    NSTextInputClient, NSTextStorage, NSTextView, NSTextViewDelegate, NSValidatedUserInterfaceItem,
-    NSView, NSWritingDirection,
+    NSMutableParagraphStyle, NSParagraphStyle, NSParagraphStyleAttributeName, NSPasteboard,
+    NSResponder, NSScrollElasticity, NSScrollView, NSSecureTextField, NSSecureTextFieldCell,
+    NSSpellChecker, NSText, NSTextAlignment, NSTextDelegate, NSTextField, NSTextFieldCell,
+    NSTextFieldDelegate, NSTextInputClient, NSTextStorage, NSTextStorageDelegate,
+    NSTextStorageEditActions, NSTextView, NSTextViewDelegate, NSValidatedUserInterfaceItem, NSView,
+    NSWritingDirection,
 };
 use objc2_core_foundation::{CGAffineTransform, CGFloat, CGPoint, CGRect, CGSize};
 use objc2_core_graphics::CGPath;
 use objc2_foundation::{
-    NSArray, NSAttributedString, NSDictionary, NSNotification, NSNotificationCenter, NSObject,
-    NSObjectProtocol, NSPoint, NSRange, NSRect, NSString, NSUndoManager,
-    NSUndoManagerDidRedoChangeNotification, NSUndoManagerDidUndoChangeNotification,
+    NSAlignmentOptions, NSArray, NSAttributedString, NSDictionary, NSMutableDictionary,
+    NSNotification, NSNotificationCenter, NSObject, NSObjectProtocol, NSPoint, NSRange, NSRect,
+    NSString, NSUndoManager, NSUndoManagerDidRedoChangeNotification,
+    NSUndoManagerDidUndoChangeNotification,
 };
 use objc2_quartz_core::{CALayer, CAShapeLayer};
 
@@ -654,12 +656,12 @@ impl Ctx {
         input.config.borrow().paste_behavior == nsh_core::PasteBehavior::Insert
     }
 
-    /// Whether the editor offers Paste for what a text view's own paste
-    /// leaves out (images, files), while the app listens to pastes.
+    /// Whether the editor offers Paste while the app listens to pastes
+    /// (`onPaste`), whenever the pasteboard holds any type (including
+    /// images, files and app-custom types).
     fn pastes_more(&self) -> bool {
         self.get().is_some_and(|(_, view, _)| {
-            view.state().events.contains(EventKind::Paste)
-                && crate::system::has_pasted_files(&NSPasteboard::generalPasteboard())
+            pastes_for_events(view.state().events, &NSPasteboard::generalPasteboard())
         })
     }
 
@@ -1135,7 +1137,8 @@ macro_rules! define_field {
                 // element VoiceOver is on while the list is open, named and
                 // expanded as the input, its selected child the input's
                 // active descendant, its linked element the list
-                // ([`crate::access::combobox_field`]).
+                // ([`crate::access::combobox_field`]). Its cell, the
+                // element clients read, answers the same.
                 #[unsafe(method_id(accessibilityRole))]
                 fn accessibility_role(&self) -> Option<Retained<NSString>> {
                     match self.combobox() {
@@ -1146,9 +1149,11 @@ macro_rules! define_field {
                     }
                 }
 
+                // The input's name ([`crate::access::editor_field`]); its
+                // cell, the element clients read, answers it too.
                 #[unsafe(method_id(accessibilityLabel))]
                 fn accessibility_label(&self) -> Option<Retained<NSString>> {
-                    match self.combobox() {
+                    match self.editor_field() {
                         Some(field) => field.label.map(|l| NSString::from_str(&l)),
                         // SAFETY: NSTextField's own label.
                         None => unsafe { msg_send![super(self), accessibilityLabel] },
@@ -1348,17 +1353,48 @@ macro_rules! define_field {
     };
 }
 
-/// What a field of an input answers for its view.
+/// What an editor of an input answers for its view.
 trait FieldOf {
+    /// The input's name and state, when the editor is the input's element.
+    fn editor_field(&self) -> Option<crate::access::EditorField>;
     /// The input view's combo box, when the field is one.
     fn combobox(&self) -> Option<crate::access::ComboboxField>;
 }
 
 impl<T: objc2::DefinedClass<Ivars = OnceCell<Ctx>>> FieldOf for T {
+    fn editor_field(&self) -> Option<crate::access::EditorField> {
+        let (_, view, _) = self.ivars().get()?.get()?;
+        crate::access::editor_field(&view)
+    }
+
     fn combobox(&self) -> Option<crate::access::ComboboxField> {
         let (_, view, _) = self.ivars().get()?.get()?;
         crate::access::combobox_field(&view)
     }
+}
+
+/// Whether `attribute` is `AXInvalid` ([`crate::access::INVALID_ATTRIBUTE`]).
+fn is_invalid_attribute(attribute: &NSString) -> bool {
+    attribute.to_string() == crate::access::INVALID_ATTRIBUTE
+}
+
+/// `names` with `AXInvalid` beside them while the content is `invalid`:
+/// NSAccessibility has no property for it, so the editor answers it, as
+/// the view does for other elements.
+fn with_invalid(names: Retained<NSArray>, invalid: bool) -> Retained<NSArray> {
+    if invalid {
+        let name = NSString::from_str(crate::access::INVALID_ATTRIBUTE);
+        // SAFETY: an array of attribute names, which are strings.
+        unsafe { msg_send![&*names, arrayByAddingObject: &*name] }
+    } else {
+        names
+    }
+}
+
+/// The value of `AXInvalid`, as WebKit gives it.
+fn invalid_value(invalid: bool) -> Retained<AnyObject> {
+    let value = NSString::from_str(if invalid { "true" } else { "false" });
+    Retained::into_super(Retained::into_super(value))
 }
 
 define_field!(
@@ -1644,8 +1680,8 @@ define_text_view!(
             }
         }
 
-        /// Paste is offered for images and files too while the app
-        /// listens; Copy for text selected around the input.
+        /// Paste is offered for any pasteboard type while the app listens;
+        /// Copy for text selected around the input.
         #[unsafe(method(validateUserInterfaceItem:))]
         fn validate(&self, item: &ProtocolObject<dyn NSValidatedUserInterfaceItem>,
         ) -> objc2::runtime::Bool {
@@ -1659,6 +1695,52 @@ define_text_view!(
             }
             // SAFETY: NSTextView's own method.
             unsafe { msg_send![super(self), validateUserInterfaceItem: item] }
+        }
+
+        // The input's name and state are its text view's
+        // ([`crate::access::editor_field`]).
+        #[unsafe(method_id(accessibilityLabel))]
+        fn accessibility_label(&self) -> Option<Retained<NSString>> {
+            match self.editor_field() {
+                Some(field) => field.label.map(|l| NSString::from_str(&l)),
+                // SAFETY: NSTextView's own label.
+                None => unsafe { msg_send![super(self), accessibilityLabel] },
+            }
+        }
+
+        #[unsafe(method_id(accessibilityHelp))]
+        fn accessibility_help(&self) -> Option<Retained<NSString>> {
+            match self.editor_field() {
+                Some(field) => field.help.map(|h| NSString::from_str(&h)),
+                // SAFETY: NSTextView's own help.
+                None => unsafe { msg_send![super(self), accessibilityHelp] },
+            }
+        }
+
+        #[unsafe(method(isAccessibilityEnabled))]
+        fn is_accessibility_enabled(&self) -> bool {
+            match self.editor_field() {
+                Some(field) => !field.disabled,
+                // SAFETY: NSTextView's own state.
+                None => unsafe { msg_send![super(self), isAccessibilityEnabled] },
+            }
+        }
+
+        #[unsafe(method_id(accessibilityAttributeNames))]
+        fn accessibility_attribute_names(&self) -> Retained<NSArray> {
+            // SAFETY: NSTextView's own attributes.
+            let names: Retained<NSArray> =
+                unsafe { msg_send![super(self), accessibilityAttributeNames] };
+            with_invalid(names, self.editor_field().is_some_and(|f| f.invalid))
+        }
+
+        #[unsafe(method_id(accessibilityAttributeValue:))]
+        fn accessibility_attribute_value(&self, attribute: &NSString) -> Option<Retained<AnyObject>> {
+            match self.editor_field() {
+                Some(field) if is_invalid_attribute(attribute) => Some(invalid_value(field.invalid)),
+                // SAFETY: NSTextView's own answer.
+                _ => unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] },
+            }
         }
 
         #[unsafe(method(isAccessibilitySelectorAllowed:))]
@@ -1689,6 +1771,14 @@ define_text_view!(
         }
     }
 );
+
+/// Whether Paste is enabled on behalf of a view's event listeners: true
+/// when `events` includes `EventKind::Paste` and `pasteboard` holds at
+/// least one type (so custom types, images and files enable Paste even
+/// when `NSTextView` cannot read them itself).
+fn pastes_for_events(events: nsh_core::EventMask, pasteboard: &NSPasteboard) -> bool {
+    events.contains(EventKind::Paste) && crate::system::has_pasted_types(pasteboard)
+}
 
 /// The surface of text area `area`, for its drags.
 fn area_surface(area: &TextArea) -> Option<Rc<Surface>> {
@@ -1925,8 +2015,8 @@ define_text_view!(
             }
         }
 
-        /// Paste is offered for images and files too while the app
-        /// listens; Copy for text selected around the input.
+        /// Paste is offered for any pasteboard type while the app listens;
+        /// Copy for text selected around the input.
         #[unsafe(method(validateUserInterfaceItem:))]
         fn validate(&self, item: &ProtocolObject<dyn NSValidatedUserInterfaceItem>,
         ) -> objc2::runtime::Bool {
@@ -2001,6 +2091,18 @@ fn cell_ctx(cell: &NSCell) -> Option<Ctx> {
     field_ctx_of(&view)
 }
 
+/// The input's name and state, for its field's `cell`.
+fn cell_editor_field(cell: &NSCell) -> Option<crate::access::EditorField> {
+    let (_, view, _) = cell_ctx(cell)?.get()?;
+    crate::access::editor_field(&view)
+}
+
+/// The input view's combo box, for its field's `cell`.
+fn cell_combobox(cell: &NSCell) -> Option<crate::access::ComboboxField> {
+    let (_, view, _) = cell_ctx(cell)?.get()?;
+    crate::access::combobox_field(&view)
+}
+
 /// Whether `action` is AppKit's semantic `AXConfirm` action.
 fn is_confirm_action(action: &NSString) -> bool {
     // SAFETY: immutable AppKit accessibility action constant.
@@ -2047,6 +2149,119 @@ macro_rules! define_field_cell {
 
             impl $name {
                 $($extra)*
+
+                /// The idle cell's line is as tall as the font's ascent and
+                /// descent: the field is that tall. AppKit sets up the field
+                /// editor to add the font's leading to its line, so for a
+                /// font with leading (Arial) the editor is taller than the
+                /// field, and its clip view scrolls it up to the line's
+                /// bottom: the text would move up on focus. Laid out without
+                /// the leading, the editor's line is the cell's, its text at
+                /// the same baseline. Here, before AppKit sizes and places
+                /// the editor, which it sets up again for every edit.
+                #[unsafe(method_id(setUpFieldEditorAttributes:))]
+                fn set_up_field_editor_attributes(&self, text: &NSText) -> Retained<NSText> {
+                    // SAFETY: NSCell's own setup of the editor it returns.
+                    let text: Retained<NSText> =
+                        unsafe { msg_send![super(self), setUpFieldEditorAttributes: text] };
+                    if let Some(view) = text.downcast_ref::<NSTextView>()
+                        // SAFETY: AppKit's getter on the main thread.
+                        && let Some(layout) = unsafe { view.layoutManager() }
+                    {
+                        layout.setUsesFontLeading(false);
+                    }
+                    text
+                }
+
+                // The field's cell is the element accessibility clients
+                // read: it has the input's name and state
+                // ([`crate::access::editor_field`]).
+                #[unsafe(method_id(accessibilityLabel))]
+                fn accessibility_label(&self) -> Option<Retained<NSString>> {
+                    match cell_editor_field(self) {
+                        Some(field) => field.label.map(|l| NSString::from_str(&l)),
+                        // SAFETY: NSTextFieldCell's own label.
+                        None => unsafe { msg_send![super(self), accessibilityLabel] },
+                    }
+                }
+
+                // A combo box's cell is the combo box clients read, as the
+                // field says ([`crate::access::combobox_field`]).
+                #[unsafe(method_id(accessibilityRole))]
+                fn accessibility_role(&self) -> Option<Retained<NSString>> {
+                    match cell_combobox(self) {
+                        Some(_) => Some(NSString::from_str("AXComboBox")),
+                        // SAFETY: NSTextFieldCell's own role.
+                        None => unsafe { msg_send![super(self), accessibilityRole] },
+                    }
+                }
+
+                #[unsafe(method(isAccessibilityExpanded))]
+                fn is_accessibility_expanded(&self) -> bool {
+                    match cell_combobox(self) {
+                        Some(field) => field.expanded,
+                        // SAFETY: NSTextFieldCell's own state.
+                        None => unsafe { msg_send![super(self), isAccessibilityExpanded] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilitySelectedChildren))]
+                fn accessibility_selected_children(&self) -> Option<Retained<NSArray>> {
+                    match cell_combobox(self).and_then(|f| f.active) {
+                        Some(active) => Some(NSArray::from_retained_slice(&[active])),
+                        // SAFETY: NSTextFieldCell's own answer.
+                        None => unsafe { msg_send![super(self), accessibilitySelectedChildren] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilityLinkedUIElements))]
+                fn accessibility_linked_ui_elements(&self) -> Option<Retained<NSArray>> {
+                    match cell_combobox(self).and_then(|f| f.controls) {
+                        Some(list) => Some(NSArray::from_retained_slice(&[list])),
+                        // SAFETY: NSTextFieldCell's own answer.
+                        None => unsafe { msg_send![super(self), accessibilityLinkedUIElements] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilityHelp))]
+                fn accessibility_help(&self) -> Option<Retained<NSString>> {
+                    match cell_editor_field(self) {
+                        Some(field) => field.help.map(|h| NSString::from_str(&h)),
+                        // SAFETY: NSTextFieldCell's own help.
+                        None => unsafe { msg_send![super(self), accessibilityHelp] },
+                    }
+                }
+
+                #[unsafe(method(isAccessibilityEnabled))]
+                fn is_accessibility_enabled(&self) -> bool {
+                    match cell_editor_field(self) {
+                        Some(field) => !field.disabled,
+                        // SAFETY: NSTextFieldCell's own state.
+                        None => unsafe { msg_send![super(self), isAccessibilityEnabled] },
+                    }
+                }
+
+                #[unsafe(method_id(accessibilityAttributeNames))]
+                fn accessibility_attribute_names(&self) -> Retained<NSArray> {
+                    // SAFETY: NSTextFieldCell's own attributes.
+                    let names: Retained<NSArray> =
+                        unsafe { msg_send![super(self), accessibilityAttributeNames] };
+                    with_invalid(names, cell_editor_field(self).is_some_and(|f| f.invalid))
+                }
+
+                #[unsafe(method_id(accessibilityAttributeValue:))]
+                fn accessibility_attribute_value(
+                    &self,
+                    attribute: &NSString,
+                ) -> Option<Retained<AnyObject>> {
+                    match cell_editor_field(self) {
+                        Some(field) if is_invalid_attribute(attribute) => {
+                            Some(invalid_value(field.invalid))
+                        }
+                        // SAFETY: NSTextFieldCell's own answer.
+                        _ => unsafe { msg_send![super(self), accessibilityAttributeValue: attribute] },
+                    }
+                }
 
                 #[unsafe(method_id(accessibilityActionNames))]
                 fn accessibility_action_names(&self) -> Retained<NSArray<NSString>> {
@@ -2478,6 +2693,30 @@ define_class!(
     }
 
     unsafe impl NSTextFieldDelegate for InputDelegate {}
+
+    unsafe impl NSTextStorageDelegate for InputDelegate {
+        #[unsafe(method(textStorage:willProcessEditing:range:changeInLength:))]
+        fn storage_will_process_editing(
+            &self,
+            storage: &NSTextStorage,
+            actions: NSTextStorageEditActions,
+            range: NSRange,
+            _delta: isize,
+        ) {
+            if !actions.contains(NSTextStorageEditActions::EditedCharacters) || range.length == 0 {
+                return;
+            }
+            // AppKit replays attributed substrings. Fix only the restored text,
+            // before layout, even if another input now has the focus.
+            if let Some(input) = self.ivars().input.upgrade()
+                && input.undo_manager.borrow().as_ref().is_some_and(|m| m.isUndoing() || m.isRedoing())
+                && let Editor::Area { view, .. } = &*input.editor.borrow()
+                && let Some(style) = view.defaultParagraphStyle()
+            {
+                apply_storage_paragraph(storage, range, &style);
+            }
+        }
+    }
 
     unsafe impl NSTextDelegate for InputDelegate {
         #[unsafe(method(textDidChange:))]
@@ -3152,8 +3391,17 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
         Editor::Area {
             scroller,
             view: text,
-            ..
+            storage,
         } => {
+            let line = LineBox::new(config.style.line_height.0 as CGFloat, natural_height(&font));
+            let style = paragraph(line, align, direction);
+            // Ordinary typing needs no storage delegate until an undo record
+            // can contain a paragraph style older than the current one.
+            if input.undo_manager.borrow().is_some()
+                && text.defaultParagraphStyle().as_deref() != Some(&*style)
+            {
+                storage.setDelegate(Some(ProtocolObject::from_ref(&*input.delegate)));
+            }
             // A built-in bar of the app's takes the indicator's place; the
             // text still scrolls with the wheel, the keys and the caret.
             scroller.setHasVerticalScroller(config.scrollbar_visible);
@@ -3179,8 +3427,7 @@ pub(crate) fn config(surface: &Rc<Surface>, view: &NshView, config: &InputConfig
             text.setAutomaticTextReplacementEnabled(
                 correct && NSSpellChecker::isAutomaticTextReplacementEnabled(),
             );
-            let line = LineBox::new(config.style.line_height.0 as CGFloat, natural_height(&font));
-            text.setDefaultParagraphStyle(Some(&paragraph(line, align)));
+            apply_paragraph(text, storage, &style);
             // The space above the first line and below the last.
             text.setTextContainerInset(CGSize::new(0.0, line.inset));
             let label = &input.placeholder;
@@ -3365,16 +3612,61 @@ impl LineBox {
     }
 }
 
-/// A text view's paragraph style: alignment and lines.
-fn paragraph(line: LineBox, align: NSTextAlignment) -> Retained<NSMutableParagraphStyle> {
+/// A text view's paragraph style: alignment, writing direction and lines.
+fn paragraph(
+    line: LineBox,
+    align: NSTextAlignment,
+    direction: NSWritingDirection,
+) -> Retained<NSMutableParagraphStyle> {
     let style = NSMutableParagraphStyle::new();
     style.setAlignment(align);
+    style.setBaseWritingDirection(direction);
     if line.fragment > 0.0 {
         style.setMinimumLineHeight(line.fragment);
         style.setMaximumLineHeight(line.fragment);
         style.setLineSpacing(line.spacing);
     }
     style
+}
+
+/// Applies `style` to a multiline text view's defaults, typing attributes and
+/// existing storage. `setDefaultParagraphStyle:` updates neither
+/// `typingAttributes` nor characters already in the storage, so typing into an
+/// empty view or at index 0 (with no preceding character to inherit from)
+/// otherwise falls back to `typingAttributes` and resets the paragraph's line
+/// height to AppKit's default.
+fn apply_paragraph(text: &NSTextView, storage: &NSTextStorage, style: &NSParagraphStyle) {
+    text.setDefaultParagraphStyle(Some(style));
+    let typing = NSMutableDictionary::dictionaryWithDictionary(&text.typingAttributes());
+    // SAFETY: `NSParagraphStyleAttributeName` is an immutable AppKit attribute
+    // key taking an `NSParagraphStyle`, and the resulting dictionary stays
+    // valid typing attributes for the text view.
+    unsafe {
+        typing.insert(NSParagraphStyleAttributeName, style);
+        text.setTypingAttributes(&typing);
+    }
+    apply_storage_paragraph(storage, NSRange::new(0, storage.length()), style);
+}
+
+fn apply_storage_paragraph(storage: &NSTextStorage, range: NSRange, style: &NSParagraphStyle) {
+    if range.length == 0 {
+        return;
+    }
+    // Other attributes (e.g. a fallback font) may split a single paragraph
+    // style into several runs. Compare the range of this attribute alone.
+    let mut effective = NSRange::new(0, 0);
+    // SAFETY: `range` is the whole storage or the edited range supplied by AppKit.
+    unsafe {
+        let current = storage.attribute_atIndex_longestEffectiveRange_inRange(
+            NSParagraphStyleAttributeName,
+            range.location,
+            &mut effective,
+            range,
+        );
+        if effective != range || !style.isEqual(current.as_deref()) {
+            storage.addAttribute_value_range(NSParagraphStyleAttributeName, style, range);
+        }
+    }
 }
 
 /// The placeholder's color: the config's, else the text color at half its
@@ -3611,19 +3903,34 @@ fn place(view: &NshView, input: &InputState) {
             // insets its text by the field editor's line padding: the
             // field reaches past the box by as much, so the text starts at
             // the content box.
-            let pad = FIELD_PADDING;
+            let inset = FIELD_PADDING;
             let height = field.intrinsicContentSize().height as f32;
-            let rect = Bounds {
-                origin: Point {
-                    x: Points(content.origin.x.0 - pad),
-                    y: Points(content.origin.y.0 + (content.size.height.0 - height) / 2.0),
+            let rect = ns_rect(
+                content.origin.x.0 - inset,
+                content.origin.y.0 + (content.size.height.0 - height) / 2.0,
+                content.size.width.0 + 2.0 * inset,
+                height,
+            );
+            // On the backing store's pixels, as the core lays the box out:
+            // AppKit edits in a clip view it aligns to them, so for a field
+            // between pixels (centering leaves half a point) it sizes the
+            // field editor past the line and scrolls it up, and the text
+            // moved on focus.
+            let rect = pad.backingAlignedRect_options(
+                rect,
+                NSAlignmentOptions::AlignMinXNearest
+                    | NSAlignmentOptions::AlignWidthNearest
+                    | NSAlignmentOptions::AlignMinYNearest
+                    | NSAlignmentOptions::AlignHeightNearest
+                    | NSAlignmentOptions::AlignRectFlipped,
+            );
+            host(
+                field,
+                Bounds {
+                    origin: Point::new(px(rect.origin.x as f32), px(rect.origin.y as f32)),
+                    size: Size::new(px(rect.size.width as f32), px(rect.size.height as f32)),
                 },
-                size: Size {
-                    width: Points(content.size.width.0 + 2.0 * pad),
-                    height: Points(height),
-                },
-            };
-            host(field, rect);
+            );
         }
         Editor::Area { scroller, view, .. } => {
             // The placeholder goes first: hosted views stack in order. A
@@ -4353,7 +4660,9 @@ mod tests {
                 inset: 3.0,
             }
         );
-        let style = paragraph(line, NSTextAlignment::Left);
+        let style = paragraph(line, NSTextAlignment::Left, NSWritingDirection::Natural);
+        assert_eq!(style.alignment(), NSTextAlignment::Left);
+        assert_eq!(style.baseWritingDirection(), NSWritingDirection::Natural);
         assert_eq!(style.minimumLineHeight(), 18.0);
         assert_eq!(style.maximumLineHeight(), 18.0);
         assert_eq!(style.lineSpacing(), 6.0);
@@ -4368,8 +4677,45 @@ mod tests {
     }
 
     #[test]
+    fn matching_paragraph_style_across_other_attributes_does_not_edit_storage() {
+        let storage = NSTextStorage::new();
+        storage.replaceCharactersInRange_withString(NSRange::new(0, 0), &NSString::from_str("abc"));
+        let all = NSRange::new(0, storage.length());
+        let style = paragraph(
+            LineBox::new(22.0, 17.0),
+            NSTextAlignment::Left,
+            NSWritingDirection::Natural,
+        );
+        apply_storage_paragraph(&storage, all, &style);
+        // SAFETY: a foreground color on the middle character of "abc".
+        unsafe {
+            storage.addAttribute_value_range(
+                NSForegroundColorAttributeName,
+                &NSColor::redColor(),
+                NSRange::new(1, 1),
+            );
+        }
+        storage.beginEditing();
+        apply_storage_paragraph(&storage, all, &style);
+        let edits = storage.editedMask();
+        storage.endEditing();
+        assert!(
+            edits.is_empty(),
+            "unchanged paragraph was rewritten: {edits:?}"
+        );
+    }
+
+    #[test]
     fn no_line_height_leaves_the_fonts_lines() {
-        let style = paragraph(LineBox::new(0.0, 18.0), NSTextAlignment::Left);
+        let style = paragraph(
+            LineBox::new(0.0, 18.0),
+            NSTextAlignment::Left,
+            NSWritingDirection::RightToLeft,
+        );
+        assert_eq!(
+            style.baseWritingDirection(),
+            NSWritingDirection::RightToLeft
+        );
         assert_eq!(style.minimumLineHeight(), 0.0);
         assert_eq!(style.maximumLineHeight(), 0.0);
         assert_eq!(style.lineSpacing(), 0.0);
@@ -4384,5 +4730,34 @@ mod tests {
     fn keys() {
         assert_eq!(key_of("\n"), "Enter");
         assert_eq!(key_of("x"), "x");
+    }
+
+    #[test]
+    fn paste_validation_for_listener_accepts_any_type_only_when_listening() {
+        let mut paste_events = nsh_core::EventMask::default();
+        paste_events.set(EventKind::Paste, true);
+
+        let mut other_events = nsh_core::EventMask::default();
+        other_events.set(EventKind::ChangeText, true);
+
+        let custom = NSPasteboard::pasteboardWithUniqueName();
+        custom.clearContents();
+        custom.setData_forType(
+            Some(&objc2_foundation::NSData::with_bytes(br#"{"text":"hi"}"#)),
+            &NSString::from_str("com.example.custom-content"),
+        );
+
+        let empty = NSPasteboard::pasteboardWithUniqueName();
+        empty.clearContents();
+
+        assert!(pastes_for_events(paste_events, &custom));
+        assert!(!pastes_for_events(paste_events, &empty));
+        assert!(!pastes_for_events(other_events, &custom));
+        assert!(!pastes_for_events(nsh_core::EventMask::default(), &custom));
+
+        for pb in [&custom, &empty] {
+            // SAFETY: NSPasteboard's method; these private test pasteboards are not used again.
+            let _: () = unsafe { msg_send![pb, releaseGlobally] };
+        }
     }
 }

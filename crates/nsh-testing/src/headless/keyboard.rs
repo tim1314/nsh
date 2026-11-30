@@ -110,7 +110,7 @@ impl Headless {
     /// Sends key `keys` without settling, except a Back transition must
     /// finish before its release is reported. True ends a typed-ahead batch
     /// after that Back transition; the caller settles the remaining events.
-    fn send_key(&mut self, keys: &str) -> Result<bool, String> {
+    pub(super) fn send_key(&mut self, keys: &str) -> Result<bool, String> {
         self.input_with(nsh_core::platform::InputModality::Keyboard);
         let stroke = Keystroke::parse(keys, self.environment.os).map_err(|e| e.to_string())?;
         // A text input the newest modal over its window covers (the app
@@ -277,6 +277,12 @@ impl Headless {
                     break 'defaults;
                 }
                 if let Some(input) = input {
+                    // Select All (Cmd+A on Apple, Ctrl+A elsewhere) selects
+                    // the whole text, as the platforms' fields do.
+                    if Keystroke::parse("mod+a", self.environment.os).is_ok_and(|a| a == stroke) {
+                        self.select_all(input);
+                        break 'defaults;
+                    }
                     let multiline = self.screen.input(input).is_some_and(|i| i.config.multiline);
                     match stroke.key {
                         keymap::Key::Enter
@@ -543,9 +549,12 @@ impl Headless {
 
     /// The app moved the focus (`focus()`, `blur()`) in `batch`, applied
     /// with input `focused` focused before it: platforms tell the views as
-    /// when the user moves it. The screen applied the calls on inputs;
-    /// where Tab stops at views that take presses, a call on one of those
-    /// moves the keyboard focus as Tab does (the batch's last call counts).
+    /// when the user moves it. The screen applied the calls on inputs; a
+    /// call on a view that takes presses moves the keyboard focus to it as
+    /// Tab does on the desktops (the batch's last call counts), on every
+    /// platform: iOS makes the view first responder and Android focuses
+    /// it, for a hardware keyboard, though Tab here stops only at inputs
+    /// there.
     pub(super) fn focus_calls(&mut self, batch: &MountBatch, focused: Option<NodeId>) {
         let now = self.screen.focused();
         if now != focused {
@@ -571,9 +580,6 @@ impl Headless {
                 self.send(new, EventKind::Focus, EventPayload::None);
                 self.select_on_focus(new);
             }
-        }
-        if !self.tabs_to_views() {
-            return;
         }
         let mut key = self.screen.key_focus();
         let mut to = None;
@@ -633,10 +639,7 @@ impl Headless {
             text: input.text.clone(),
             count: input.count,
         };
-        self.engine
-            .control()
-            .dispatch_event(id, EventKind::ChangeText, payload);
-        self.report_selection(id);
+        self.report_edit(id, payload);
     }
 }
 

@@ -42,9 +42,7 @@ naga = { workspace = true, optional = true }
 # WOFF and WOFF2 fonts (`text::font_data`).
 wuff.workspace = true
 # Fonts' family names (`text::font_family`).
-ttf-parser.workspace = true
-# `nsh/mobile`'s `DateTimePicker` values (`mobile.rs`).
-chrono.workspace = true
+skrifa.workspace = true
 
 [features]
 # SVG images for the native backends (`svg`: sniffing, sizes and rasters with

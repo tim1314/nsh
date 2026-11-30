@@ -19,6 +19,10 @@
   (Dynamic Type on iOS; on both, a box a fraction of a point shorter than the line's measured height).
   CoreText positions it from the same top edge as an unconstrained line; the view's drawing bounds clip the
   excess. Empty and zero-height boxes stay empty.
+  On both, the box a text measures holds its cut last line as drawn: the end of the text that `ellipsis-start` and
+  `ellipsis-middle` keep (and an ellipsis, which takes the font of the text's end) grows that line when it is set in a
+  larger font or holds a taller attachment, below the line above, as on a line not cut; a fixed `lineHeight` holds a
+  larger font there as on any line. A box too short for the text keeps such a line below the line above too.
   `onTextLayout` reports the final lines (`TextEngine::lines`: range, box, ascender, descender, cap / x height); Rust
   components can subscribe with `Text::on_text_layout` (`TextGeometry`) to query `lines`, `hit_test`, `caret_rect` and
   `range_rects` directly on the engine's final layout in source UTF-16 offsets (skipping synthetic span-padding
@@ -108,7 +112,8 @@
   own selection takes the clicks). Positions are (text index, UTF-16 offset),
   never inside a surrogate pair. A point outside every text is hit-tested in reading order: when it sits below a text
   in a closer, horizontally disjoint column than any text whose row contains it, it stays in that column (clamping to
-  the vertically nearer text above or below in the column); otherwise the horizontally nearest text on its row, above
+  the vertically nearer text above or below in the column, but never a text below the end of the point's row, as
+  the next row of a table whose wrapped cell makes this one taller); otherwise the horizontally nearest text on its row, above
   every text the first text's start, and between rows or below a column the vertically nearer edge in the point's
   column (falling back to document order when no column has width). Words are runs of letters, digits and `_`, runs
   of spaces, or single other characters (each CJK ideograph, kana, emoji or punctuation mark); a triple click selects
@@ -135,6 +140,16 @@
   (`selectable_view.rs`, `SelectableView.java`): the shared Rust model runs on the UI thread over JNI, hit-testing
   through a Java callback; a long press selects a word (the long press haptic), then handles (the text handles' tick
   as an end moves) and a floating `ActionMode` (Copy, Select all, Share).
+- **Ends in list items**: `onSelectionChange`'s `anchor` and `focus` name the list item each end of a selectable
+  view's selection is in (`{ key, offset }`). Backends report each end as its text's node and the offset in it
+  (`SelectionModel::ends`, `selection::end_fields`) and keep the rows of the ends rendered (`KeptRows`). The engine
+  has the core name them (`Core::name_selection_ends`, `core/selection_ends.rs`): from the innermost list cell around
+  the text out, the runtime says what it calls each row (`selection::ListItemKey`, `nsh-js` `list::row_key`, the same
+  naming as `onViewableItemsChange`). The first row it names gives the key, and the offset is in the copy of that
+  row's item; a row it cannot name leaves the end out; rows of lists it does not hold (a Rust component's) go by the
+  innermost one's index. The core lists a cell's texts with `selection::list_texts`, which macOS and the headless
+  backend also use for an area; the other backends still walk their views themselves. An end outside a list item
+  leaves its field out. The web does not report them yet.
 - **Selection menu**: `selectionMenu` on a selectable view (Rust `Element::selection_menu`, the host prop
   `Prop::SelectionMenu`, `ViewProps::selection_menu`) takes `nsh/desktop`'s `MenuItem`s, each running its `onSelect`;
   they go after the system's items, which always stay. The core keeps plain items and separators
@@ -212,7 +227,12 @@
   baseline, so a line grows where an attachment reaches past the font, as Android's `ImageSpan` grows it. With a fixed
   `lineHeight` a line holding an attachment is at least as tall as its text's lines (the font with the line height
   spread around it, CSS's strut) and grows only where the attachment reaches past that box, on every engine: the
-  line height is never a cap that cuts an attachment to the line. CSS's
+  line height is never a cap that cuts an attachment to the line. The strut is the root `<Text>`'s, carried on
+  `AttributedText` as the hidden `paragraph_strut` `ResolvedTextStyle` (only its font size, weight, family, italic,
+  font variant and resolved line height count): a smaller nested span never lowers the paragraph or moves its baseline.
+  The core always sets it; a directly constructed text without one keeps the engines' historic first-span fallback
+  (`AttributedText::paragraph_strut_or_first`). Windows, Linux and GPUI put that box into every custom line;
+  CoreText uses it for the paragraph height and returns smaller-span-only lines to the strut baseline. CSS's
   `top` / `bottom` (the line box's) and `sub` / `super` / lengths are not offered: the engines size placeholders
   before lines exist. The headless engine's natural font is 1.2 em (ascent 1.2 em, descent 0, x height 0.5 em), with explicit `lineHeight` spread around that ascent by half-leading. After the final layout the core places its native view, a child of the text view (Android's
   `TextBox` is a ViewGroup for this), on the placeholder (`TextEngine::attachments`); attachments cut off by the line limit or

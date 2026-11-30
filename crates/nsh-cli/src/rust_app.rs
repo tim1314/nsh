@@ -2068,6 +2068,7 @@ const NSH_CRATES: &[&str] = &[
     "nsh-package",
     "nsh-js",
     "nsh-engine",
+    "nsh-gpu",
     "nsh-testing",
     "nsh-bundler",
     "nsh-dev",
@@ -2503,10 +2504,16 @@ impl RustApp {
     }
 
     /// Its crates' packages, for what the steps say they build
-    /// (`charts, storage`).
+    /// (`charts, storage`), counted past two (`4 crates`): a step's line
+    /// stays one short line however many crates the app has.
     fn packages(&self) -> String {
-        let packages: Vec<&str> = self.crates.iter().map(|c| c.package.as_str()).collect();
-        packages.join(", ")
+        match self.crates.len() {
+            0..=2 => {
+                let packages: Vec<&str> = self.crates.iter().map(|c| c.package.as_str()).collect();
+                packages.join(", ")
+            }
+            n => format!("{n} crates"),
+        }
     }
 
     /// Whether `path` is part of the app's Rust code (the sources and
@@ -2608,11 +2615,12 @@ impl RustApp {
     }
 
     /// What the steps say they build: `the Rust crate charts`, `the Rust
-    /// crates charts, storage`.
+    /// crates charts, storage`, `4 Rust crates`.
     fn crates_what(&self) -> String {
         match self.crates.as_slice() {
             [one] => format!("the Rust crate {}", one.package),
-            _ => format!("the Rust crates {}", self.packages()),
+            [_, _] => format!("the Rust crates {}", self.packages()),
+            crates => format!("{} Rust crates", crates.len()),
         }
     }
 
@@ -3375,11 +3383,7 @@ opt-level = \"s\"
     ) -> anyhow::Result<Option<crate::runtime::WebRuntime>> {
         const WASM: &str = "wasm32-unknown-unknown";
         let out = self.workspace.join("web-runtime");
-        let wasm = if rust {
-            out.join("nsh-rust.wasm")
-        } else {
-            out.join(kind.file())
-        };
+        let wasm = out.join(web_runtime_file(kind, rust));
         // The module's wasm-bindgen glue, when the app's crates call JS
         // through wasm-bindgen (`crate::bindgen`).
         let stem = wasm
@@ -3441,22 +3445,17 @@ opt-level = \"s\"
         };
         let built = self.build_with(cmd, &build)?;
         fs::create_dir_all(&out)?;
-        // Both kinds build to the same file: each keeps a copy of its own,
-        // through wasm-bindgen when the app's crates call JS through it.
-        // A runtime wasm-bindgen runs on cannot be split afterwards, so what
-        // the app does not use is left out before it: the gates of the parts
-        // of `nsh/base` the app never makes by name and the shader gate when
-        // it shows no shader.
-        let pruned = if rust {
-            self.without_unused_gates(&built, &out, &stem)?
-        } else {
-            None
+        // Each kind has its own file (`web_runtime_file`). The development
+        // one goes through wasm-bindgen when the app's crates call JS
+        // through it; the published one is linkable and kept as it is:
+        // `nsh package` splits it first (`web::link`).
+        runtime.glue = match kind {
+            crate::runtime::WebKind::Browser => {
+                crate::bindgen::install_linkable(&built, &out, &stem)?;
+                None
+            }
+            crate::runtime::WebKind::Dev => crate::bindgen::install(&built, &out, &stem)?,
         };
-        let installed = crate::bindgen::install(pruned.as_deref().unwrap_or(&built), &out, &stem);
-        if let Some(pruned) = &pruned {
-            let _ = fs::remove_file(pruned);
-        }
-        runtime.glue = installed?;
         if self.nsh.source().is_none() {
             let js = self.resolved_crate("nsh-platform-web")?.join("web/nsh.js");
             crate::runtime::copy_browser_host(
@@ -3554,7 +3553,7 @@ opt-level = \"s\"
             .filter(|c| !installed.as_ref().is_some_and(|d| c.dir.starts_with(d)))
             .map(|c| c.package.as_str())
             .collect();
-        if self.nsh.source().is_some() {
+        if matches!(self.nsh, Nsh::Source(_)) {
             changing.extend(
                 NSH_CRATES
                     .iter()
@@ -3901,33 +3900,6 @@ opt-level = \"s\"
             once.record(&path);
         }
         Ok(path)
-    }
-
-    /// The web runtime `built` without the gates the app does not need, in
-    /// `out`, when it goes through wasm-bindgen
-    /// ([`crate::web::without_unused_gates`]); `None` when it does not or
-    /// every gate stays.
-    fn without_unused_gates(
-        &self,
-        built: &Path,
-        out: &Path,
-        stem: &str,
-    ) -> anyhow::Result<Option<PathBuf>> {
-        let module = fs::read(built).with_context(|| format!("read {}", built.display()))?;
-        if crate::bindgen::needs(&module)?.is_none() {
-            return Ok(None);
-        }
-        let Some(pruned) = crate::web::without_unused_gates(&module)? else {
-            return Ok(None);
-        };
-        ui::debug(format!(
-            "web runtime: left out the gates the app does not need: nsh/base's parts it never makes by name, shaders it never shows ({} to {} bytes)",
-            module.len(),
-            pruned.len()
-        ));
-        let path = out.join(format!("{stem}-without-gates.wasm"));
-        fs::write(&path, pruned).with_context(|| format!("write {}", path.display()))?;
-        Ok(Some(path))
     }
 
     /// The development host (`runner` false) or release runner of the app,
@@ -4638,7 +4610,9 @@ fn set_deployment_target(
 /// this CLI, the workspace's manifests and lock file, the package's
 /// generated files, the command line and the environment Cargo reads, and
 /// the binary's size and time. An app's own crates and nshm from a
-/// directory can change at any time: their builds are always Cargo's.
+/// directory can change at any time: their builds are always Cargo's. So
+/// is a build with the app's crates retargeted into `app-crates/`: those
+/// manifests name the app's own sources, which nothing here hashes.
 struct BuiltOnce {
     record: PathBuf,
     fingerprint: String,
@@ -4652,6 +4626,9 @@ impl BuiltOnce {
         let installed =
             nsh_bundler::nshm::installed_dir().and_then(|d| dunce::canonicalize(d).ok());
         let workspace = dunce::canonicalize(workspace).ok()?;
+        if workspace.join("app-crates").exists() {
+            return None;
+        }
         let mut hash = sha2::Sha256::new();
         hash.update(concat!(env!("CARGO_PKG_VERSION"), "\n").as_bytes());
         // This nsh: another build of it may generate other code.
@@ -4858,6 +4835,19 @@ fn nsh_crate(source: &Path, name: &str) -> PathBuf {
     match name {
         "nsh-platform-gpui" | "nsh-gpui-host" => source.join("crates/gpui").join(name),
         _ => source.join("crates").join(name),
+    }
+}
+
+/// The file in `web-runtime/` an app's web runtime of `kind` is put in;
+/// `rust`: a Rust app's. One per kind: the development one goes through
+/// wasm-bindgen as it is built and the published one does not
+/// (`bindgen::install_linkable`), so neither may replace the other's module
+/// or remove its glue (`nsh dev` serves the development one as it finds it).
+fn web_runtime_file(kind: crate::runtime::WebKind, rust: bool) -> &'static str {
+    match (rust, kind) {
+        (true, crate::runtime::WebKind::Browser) => "nsh-rust-browser.wasm",
+        (true, crate::runtime::WebKind::Dev) => "nsh-rust-dev.wasm",
+        (false, kind) => kind.file(),
     }
 }
 
@@ -5099,6 +5089,40 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// A build that links only generated code is Cargo's once; one with the
+    /// app's crates retargeted into `app-crates/` (manifests that name the
+    /// app's own sources) is always Cargo's.
+    #[test]
+    fn a_retargeted_build_is_always_cargos() {
+        let dir = std::env::temp_dir().join(format!("nsh-built-once-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let member = dir.join("rust-ios");
+        std::fs::create_dir_all(&member).unwrap();
+        std::fs::write(
+            dir.join("Cargo.toml"),
+            "[workspace]\nmembers = [\"rust-ios\"]\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("Cargo.lock"), "").unwrap();
+        std::fs::write(
+            member.join("Cargo.toml"),
+            "[package]\nname = \"rust-ios\"\n\n[dependencies]\n\
+             app = { path = \"../app-crates/app\" }\n",
+        )
+        .unwrap();
+        let cmd = std::process::Command::new("cargo");
+        assert!(super::BuiltOnce::of(&dir, "rust-ios", &cmd).is_some());
+        let app = dir.join("app-crates/app");
+        std::fs::create_dir_all(&app).unwrap();
+        std::fs::write(
+            app.join("Cargo.toml"),
+            "[package]\nname = \"app\"\n\n[lib]\npath = \"/elsewhere/app/src/lib.rs\"\n",
+        )
+        .unwrap();
+        assert!(super::BuiltOnce::of(&dir, "rust-ios", &cmd).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
     /// What `nsh.json`'s `"watch"` names is out of the watcher's events.
     #[test]
     fn a_watch_ignore_takes_its_events_out() {
@@ -5208,6 +5232,33 @@ mod tests {
             minimums: crate::apple::AppleMinimums::default(),
             shared: false,
         }
+    }
+
+    /// A step names one or two crates and counts more, so its line stays
+    /// short.
+    #[test]
+    fn steps_name_two_crates_and_count_more() {
+        let dir = Path::new("/app");
+        let named = |packages: &[&str]| {
+            let crates: Vec<(&str, PathBuf)> = packages.iter().map(|p| (*p, dir.join(p))).collect();
+            let app = app(dir, &crates, None);
+            (app.crates_what(), app.packages())
+        };
+        assert_eq!(
+            named(&["charts"]),
+            ("the Rust crate charts".to_owned(), "charts".to_owned())
+        );
+        assert_eq!(
+            named(&["charts", "storage"]),
+            (
+                "the Rust crates charts, storage".to_owned(),
+                "charts, storage".to_owned()
+            )
+        );
+        assert_eq!(
+            named(&["nsh-extra", "nsh-icon", "nsh-icon-lucide", "nsmetry"]),
+            ("4 Rust crates".to_owned(), "4 crates".to_owned())
+        );
     }
 
     /// Builds for an Apple system get the deployment target of the app's
@@ -6524,6 +6575,27 @@ mod tests {
         let manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
         assert!(manifest.contains("[patch.crates-io]"), "{manifest}");
         assert!(manifest.contains(&format!("[patch.{url:?}]")), "{manifest}");
+        // An immutable Cargo Git checkout keeps `[profile.dev.package."*"]`
+        // (`opt-level = 3`) for `nsh-*` crates; only the app's own crates stay
+        // unoptimized.
+        assert!(
+            manifest.contains("[profile.dev.package.\"git-app\"]\nopt-level = 0"),
+            "{manifest}"
+        );
+        assert!(
+            !manifest.contains("[profile.dev.package.\"nsh-platform-macos\"]"),
+            "{manifest}"
+        );
+        // A local editable checkout (`Nsh::Source`) still overrides `nsh-*` to
+        // `opt-level = 0` for fast incremental rebuilds.
+        let source_dir = app.nsh.source().expect("checkout path").to_path_buf();
+        app.nsh = Nsh::Source(source_dir);
+        app.write_workspace().unwrap();
+        let source_manifest = std::fs::read_to_string(app.workspace.join("Cargo.toml")).unwrap();
+        assert!(
+            source_manifest.contains("[profile.dev.package.\"nsh-platform-macos\"]\nopt-level = 0"),
+            "{source_manifest}"
+        );
         let host = std::fs::read_to_string(app.workspace.join("ios-host/Cargo.toml")).unwrap();
         assert!(host.contains("nsh-ios-host = { path ="), "{host}");
         assert!(!host.contains("version = \"="), "{host}");
@@ -6627,6 +6699,48 @@ mod tests {
             assert_eq!(manifest.matches(table).count(), 1, "{table}: {manifest}");
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn the_published_web_runtime_leaves_the_development_one_and_its_glue() {
+        use crate::runtime::WebKind;
+        let out = std::env::temp_dir().join(format!("nsh-rust-web-kinds-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&out);
+        std::fs::create_dir_all(&out).unwrap();
+        for rust in [false, true] {
+            let stem = |kind| {
+                super::web_runtime_file(kind, rust)
+                    .strip_suffix(".wasm")
+                    .unwrap()
+            };
+            let (dev, browser) = (stem(WebKind::Dev), stem(WebKind::Browser));
+            assert_ne!(dev, browser);
+            // What `bindgen::install` leaves for the development runtime
+            // when its crates call JS through wasm-bindgen.
+            let dev_files = [
+                out.join(format!("{dev}.wasm")),
+                out.join(format!("{dev}-bindgen.js")),
+                out.join(format!("{dev}-bindgen/snippets/a.js")),
+            ];
+            for file in &dev_files {
+                std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+                std::fs::write(file, "dev").unwrap();
+            }
+            let built = out.join("built.wasm");
+            std::fs::write(&built, "linkable").unwrap();
+            crate::bindgen::install_linkable(&built, &out, browser).unwrap();
+            for file in &dev_files {
+                assert_eq!(
+                    std::fs::read_to_string(file).unwrap(),
+                    "dev",
+                    "{}",
+                    file.display()
+                );
+            }
+            let published = out.join(format!("{browser}.wasm"));
+            assert_eq!(std::fs::read_to_string(published).unwrap(), "linkable");
+        }
+        let _ = std::fs::remove_dir_all(&out);
     }
 
     #[test]

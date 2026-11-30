@@ -31,7 +31,10 @@ use windows::{
     Win32::{
         Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM},
         Graphics::{
-            Dwm::{DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmSetWindowAttribute},
+            Dwm::{
+                DWMWA_CLOAK, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmFlush, DwmGetWindowAttribute,
+                DwmSetWindowAttribute,
+            },
             Gdi::{
                 BeginPaint, CreateSolidBrush, DeleteObject, EndPaint, FillRect, GetDC,
                 GetMonitorInfoW, InvalidateRect, MONITOR_DEFAULTTONEAREST, MONITORINFO,
@@ -393,6 +396,8 @@ pub(crate) fn create_app_window(
     if ex & WS_EX_LAYERED.0 != 0 {
         crate::shell::opaque_layer(hwnd);
     }
+    // Before it first shows, so its taskbar button has the app's icon.
+    set_icon(hwnd, surface.icon.borrow().as_deref());
     Ok(hwnd)
 }
 
@@ -923,6 +928,11 @@ impl UiThread {
         UiThread(DISPATCHER.with(Cell::get))
     }
 
+    /// Whether the calling thread is this UI thread.
+    pub(crate) fn is_current(self) -> bool {
+        self.0 != 0 && DISPATCHER.with(Cell::get) == self.0
+    }
+
     /// Runs `f` on that thread (from any thread), in its message loop.
     /// Dropped when it has no dispatcher or the post fails (the thread is
     /// gone).
@@ -981,18 +991,40 @@ pub(crate) fn set_cloaked(hwnd: HWND, cloaked: bool) {
     };
 }
 
-/// Darkens (or not) a top-level window's title bar.
+/// Darkens (or not) a top-level window's title bar. A shown window's
+/// frame is redrawn when it changes: DWM keeps the caption it painted
+/// until the frame changes, while its text and buttons already follow.
 pub(crate) fn set_dark_title_bar(hwnd: HWND, dark: bool) {
     let value: i32 = dark.into();
-    // SAFETY: a BOOL-sized attribute value.
-    let _ = unsafe {
-        DwmSetWindowAttribute(
+    let mut current: i32 = 0;
+    // SAFETY: BOOL-sized attribute values; plain calls on a live window.
+    unsafe {
+        let known = DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &mut current as *mut i32 as *mut _,
+            std::mem::size_of::<i32>() as u32,
+        )
+        .is_ok();
+        let set = DwmSetWindowAttribute(
             hwnd,
             DWMWA_USE_IMMERSIVE_DARK_MODE,
             &value as *const i32 as *const _,
             std::mem::size_of::<i32>() as u32,
         )
-    };
+        .is_ok();
+        if set && known && (current != 0) != dark && IsWindowVisible(hwnd).as_bool() {
+            let _ = SetWindowPos(
+                hwnd,
+                None,
+                0,
+                0,
+                0,
+                0,
+                SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE,
+            );
+        }
+    }
 }
 
 /// Runs the message loop until the last top-level window closes.
@@ -1325,6 +1357,10 @@ fn handle(
             return Some(DefWindowProcW(hwnd, original, wparam, lparam));
         }
     }
+    // The window's menu bar goes with it, whichever window it is.
+    if msg == WM_DESTROY {
+        crate::chrome::window_destroyed(surface, hwnd);
+    }
     // What the app's window API asks of a top-level window: its limits,
     // policies and state.
     if (data.top_level || data.window.is_some())
@@ -1404,7 +1440,7 @@ fn handle(
         // `WM_UAHDRAWMENU`, `WM_UAHDRAWMENUITEM`: the menu bar.
         0x0091 | 0x0092 => return crate::chrome::draw_menu_bar(surface, hwnd, msg, lparam),
         WM_COMMAND if (wparam.0 >> 16) & 0xFFFF == 0 && lparam.0 == 0 => {
-            crate::chrome::menu_command(surface, (wparam.0 & 0xFFFF) as u16);
+            crate::chrome::menu_command(surface, hwnd, (wparam.0 & 0xFFFF) as u16);
             return Some(LRESULT(0));
         }
         WM_NSH_PAINT => {
@@ -1460,7 +1496,7 @@ fn handle(
                 };
             }
             sync_size(surface, hwnd);
-            crate::chrome::dpi_changed(surface);
+            crate::chrome::dpi_changed(surface, hwnd);
             crate::tray::refresh(hwnd);
             crate::window_state::displays_changed(surface);
         }
@@ -1596,7 +1632,8 @@ fn handle(
                 WM_POINTERCAPTURECHANGED => PointerKind::Cancel,
                 _ => PointerKind::Move,
             };
-            let sample = pen_sample(id, info.pointerType.0 == 3);
+            let time = surface.clock();
+            let sample = pen_sample(id, info.pointerType.0 == 3, hwnd, scale, time);
             crate::input::set_pen_sample(id + 2, Some(sample));
             crate::input::pointer(
                 surface,
@@ -1609,7 +1646,7 @@ fn handle(
                     pointer: id + 2,
                     touch: info.pointerType.0 == 2,
                     pen: info.pointerType.0 == 3,
-                    time: surface.clock(),
+                    time,
                     modifiers: modifiers(),
                     clicks: 1,
                 },
@@ -1684,6 +1721,7 @@ fn handle(
         WM_WINDOWPOSCHANGED if data.top_level => {
             crate::window_state::report_main(surface);
             crate::system::lifecycle_changed(surface);
+            crate::box_none::shown_or_hidden(hwnd);
         }
         // An embedded surface's: its root window's ([`observe_root`]).
         WM_NSH_ROOT => crate::system::lifecycle_changed(surface),
@@ -1710,6 +1748,7 @@ fn handle(
             crate::presence::session_changed(surface, wparam.0 as u32);
         }
         WM_DESTROY => {
+            crate::box_none::forget(hwnd);
             crate::window_close::destroyed(surface);
             crate::tray::destroyed(hwnd);
             crate::global_shortcut::destroyed(hwnd);
@@ -1760,6 +1799,37 @@ fn window_api(
                 info.ptMaxTrackSize = POINT { x, y };
             }
             Some(Some(LRESULT(0)))
+        }
+        WM_SIZING => {
+            let attrs = shell.attrs();
+            // SAFETY: `lparam` is the drag's RECT, which the handler may change.
+            let rect = unsafe { &mut *(lparam.0 as *mut RECT) };
+            let result = attrs.aspect_ratio.map(|ratio| {
+                let scale = dpi(hwnd) as f32 / 96.0;
+                let (l, t, r, b) = frame_extents(hwnd);
+                let extra = (l + r, t + b);
+                let limits = crate::shell::track_sizes(&attrs, scale, extra);
+                let (left, top, right, bottom) = crate::shell::aspect_sizing(
+                    (rect.left, rect.top, rect.right, rect.bottom),
+                    wparam.0 as u32,
+                    ratio,
+                    extra,
+                    limits,
+                );
+                *rect = RECT {
+                    left,
+                    top,
+                    right,
+                    bottom,
+                };
+                Some(LRESULT(1))
+            });
+            if attrs.frameless()
+                && let Some(id) = data.window
+            {
+                crate::app_window::prepare_resize(surface, id, *rect);
+            }
+            result
         }
         WM_SYSCOMMAND => {
             let command = (wparam.0 & 0xFFF0) as u32;
@@ -1822,6 +1892,7 @@ fn window_api(
                 // Shown, hidden, minimized or restored: the app's state
                 // follows its own windows (the host never shows).
                 crate::system::lifecycle_changed(surface);
+                crate::box_none::shown_or_hidden(hwnd);
             }
             None
         }
@@ -1896,37 +1967,38 @@ fn sys_close(hwnd: HWND, lparam: LPARAM) -> crate::shell::SysClose {
 }
 
 /// The pressure and tilt contact `id` reports (`pen`: a pen, else a
-/// finger), from `GetPointerPenInfo` / `GetPointerTouchInfo`.
-fn pen_sample(id: u32, pen: bool) -> crate::input::PenSample {
+/// finger), from `GetPointerPenInfo` / `GetPointerTouchInfo`; for a pen,
+/// also its eraser and barrel button and the samples merged into the
+/// message (`hwnd`'s points at `scale`, `time` being the message's
+/// [`crate::input::PointerEvent::time`]).
+fn pen_sample(id: u32, pen: bool, hwnd: HWND, scale: f32, time: f64) -> crate::input::PenSample {
     use windows::Win32::UI::Input::Pointer::{
         GetPointerPenInfo, GetPointerTouchInfo, POINTER_PEN_INFO, POINTER_TOUCH_INFO,
     };
-    // PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y; TOUCH_MASK_PRESSURE.
-    const PRESSURE: u32 = 0x1;
-    const TILT_X: u32 = 0x4;
-    const TILT_Y: u32 = 0x8;
-    const TOUCH_PRESSURE: u32 = 0x4;
+    // PEN_FLAG_BARREL, PEN_FLAG_INVERTED, PEN_FLAG_ERASER.
+    const BARREL: u32 = 0x1;
+    const INVERTED: u32 = 0x2;
+    const ERASER: u32 = 0x4;
     let mut sample = crate::input::PenSample {
         pen,
         pressure: None,
         tilt: (0.0, 0.0),
+        eraser: false,
+        barrel: false,
+        merged: Vec::new(),
     };
     if pen {
         let mut info = POINTER_PEN_INFO::default();
         // SAFETY: a local out value.
         if unsafe { GetPointerPenInfo(id, &mut info) }.is_ok() {
-            let mask = info.penMask;
-            if mask & PRESSURE != 0 {
-                sample.pressure = Some((info.pressure as f32 / 1024.0).clamp(0.0, 1.0));
-            }
-            if mask & TILT_X != 0 {
-                sample.tilt.0 = info.tiltX as f32;
-            }
-            if mask & TILT_Y != 0 {
-                sample.tilt.1 = info.tiltY as f32;
-            }
+            (sample.pressure, sample.tilt) = pen_values(&info);
+            sample.eraser = info.penFlags & (ERASER | INVERTED) != 0;
+            sample.barrel = info.penFlags & BARREL != 0;
+            sample.merged = pen_history(id, &info, hwnd, scale, time);
         }
     } else {
+        // TOUCH_MASK_PRESSURE.
+        const TOUCH_PRESSURE: u32 = 0x4;
         let mut info = POINTER_TOUCH_INFO::default();
         // SAFETY: a local out value.
         if unsafe { GetPointerTouchInfo(id, &mut info) }.is_ok()
@@ -1936,6 +2008,87 @@ fn pen_sample(id: u32, pen: bool) -> crate::input::PenSample {
         }
     }
     sample
+}
+
+/// The pressure (0 to 1, when sensed) and tilt (degrees) of a pen sample.
+fn pen_values(
+    info: &windows::Win32::UI::Input::Pointer::POINTER_PEN_INFO,
+) -> (Option<f32>, (f32, f32)) {
+    // PEN_MASK_PRESSURE, PEN_MASK_TILT_X, PEN_MASK_TILT_Y.
+    const PRESSURE: u32 = 0x1;
+    const TILT_X: u32 = 0x4;
+    const TILT_Y: u32 = 0x8;
+    let mask = info.penMask;
+    let pressure = (mask & PRESSURE != 0).then(|| (info.pressure as f32 / 1024.0).clamp(0.0, 1.0));
+    let tilt_x = if mask & TILT_X != 0 {
+        info.tiltX as f32
+    } else {
+        0.0
+    };
+    let tilt_y = if mask & TILT_Y != 0 {
+        info.tiltY as f32
+    } else {
+        0.0
+    };
+    (pressure, (tilt_x, tilt_y))
+}
+
+/// The pen samples the system merged into the message of pen `id` whose
+/// own sample is `current` (`GetPointerPenInfoHistory`), oldest first and
+/// without `current`, in `hwnd`'s points at `scale`. Their times count back
+/// from `time` (the message's) by the performance counter, or by `dwTime`
+/// when there is none.
+fn pen_history(
+    id: u32,
+    current: &windows::Win32::UI::Input::Pointer::POINTER_PEN_INFO,
+    hwnd: HWND,
+    scale: f32,
+    time: f64,
+) -> Vec<crate::input::MergedSample> {
+    use windows::Win32::{
+        System::Performance::QueryPerformanceFrequency,
+        UI::Input::Pointer::{GetPointerPenInfoHistory, POINTER_PEN_INFO},
+    };
+    let count = current.pointerInfo.historyCount;
+    if count < 2 {
+        return Vec::new();
+    }
+    let mut entries = vec![POINTER_PEN_INFO::default(); count as usize];
+    let mut n = count;
+    // SAFETY: `entries` holds `n` values.
+    if unsafe { GetPointerPenInfoHistory(id, &mut n, Some(entries.as_mut_ptr())) }.is_err() {
+        return Vec::new();
+    }
+    entries.truncate(n.min(count) as usize);
+    let mut frequency = 0i64;
+    // SAFETY: a local out value.
+    let _ = unsafe { QueryPerformanceFrequency(&mut frequency) };
+    let now = &current.pointerInfo;
+    // Newest first, the first being the message's own sample.
+    entries
+        .iter()
+        .skip(1)
+        .rev()
+        .map(|entry| {
+            let at = &entry.pointerInfo;
+            let ago = if frequency > 0 && now.PerformanceCount != 0 && at.PerformanceCount != 0 {
+                now.PerformanceCount.saturating_sub(at.PerformanceCount) as f64 / frequency as f64
+            } else {
+                now.dwTime.wrapping_sub(at.dwTime) as f64 / 1000.0
+            };
+            let mut p = at.ptPixelLocation;
+            // SAFETY: plain call.
+            let _ = unsafe { ScreenToClient(hwnd, &mut p) };
+            let (pressure, tilt) = pen_values(entry);
+            crate::input::MergedSample {
+                x: p.x as f32 / scale,
+                y: p.y as f32 / scale,
+                pressure,
+                tilt,
+                time: time - ago,
+            }
+        })
+        .collect()
 }
 
 /// True when a mouse message was synthesized from touch or pen input,
@@ -2179,24 +2332,40 @@ fn update_cursor(surface: &Rc<Surface>, hwnd: HWND, scale: f32) {
 /// A style batch does not trigger `WM_SETCURSOR`: apply its cursor at the
 /// resting mouse, keeping other windows and non-client cursors intact.
 pub(crate) fn refresh_cursor(surface: &Rc<Surface>) {
-    let hwnd = surface.hwnd();
     let mut p = POINT::default();
+    // SAFETY: plain calls with a local out value.
+    let hwnd = unsafe {
+        if GetCursorPos(&mut p).is_err() {
+            return;
+        }
+        WindowFromPoint(p)
+    };
+    // The window may show its own dialog root rather than the host surface.
+    if !surface_of(hwnd).is_some_and(|owner| Rc::ptr_eq(&owner, surface)) {
+        return;
+    }
     // SAFETY: plain calls with a local value; the hit test is the window's
     // own (a custom title bar's caption is not the client area).
     let over = unsafe {
-        GetCursorPos(&mut p).is_ok()
-            && WindowFromPoint(p) == hwnd
-            && SendMessageW(
-                hwnd,
-                WM_NCHITTEST,
-                None,
-                Some(LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)),
-            )
-            .0 as u32
-                == HTCLIENT
+        SendMessageW(
+            hwnd,
+            WM_NCHITTEST,
+            None,
+            Some(LPARAM(((p.y as u16 as isize) << 16) | p.x as u16 as isize)),
+        )
+        .0 as u32
+            == HTCLIENT
     };
     if over {
-        update_cursor(surface, hwnd, surface.scale());
+        // SAFETY: the owned window chooses its input root and scale.
+        unsafe {
+            SendMessageW(
+                hwnd,
+                WM_SETCURSOR,
+                Some(WPARAM(hwnd.0 as usize)),
+                Some(LPARAM(HTCLIENT as isize)),
+            );
+        }
     }
 }
 
@@ -2318,6 +2487,18 @@ impl Ticker {
         self.shared.pending.store(false, Ordering::Release);
     }
 
+    /// A tick is posted and not handled yet, for tests.
+    #[cfg(test)]
+    pub(crate) fn posted_for_test(&self) {
+        self.shared.pending.store(true, Ordering::Release);
+    }
+
+    /// Whether the posted tick is not handled yet, for tests.
+    #[cfg(test)]
+    pub(crate) fn pending_for_test(&self) -> bool {
+        self.shared.pending.load(Ordering::Acquire)
+    }
+
     /// No frames are wanted until [`Ticker::resume`].
     pub(crate) fn pause(&self) {
         self.shared.pending.store(false, Ordering::Release);
@@ -2342,6 +2523,13 @@ impl Drop for Ticker {
             let _ = t.join();
         }
     }
+}
+
+/// The root node of the window `hwnd` is: one of the app's own, or the
+/// surface's own top-level window (`ROOT_ID`); none for an embedded one.
+pub(crate) fn root_id(hwnd: HWND) -> Option<NodeId> {
+    let data = data(hwnd)?;
+    data.window.or(data.top_level.then_some(ROOT_ID))
 }
 
 /// The surface window `hwnd` (its own or one of the app's own) is of

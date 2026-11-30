@@ -658,6 +658,45 @@ test("a list separator that is one If follows its condition after rows move", { 
   close();
 });
 
+test("list reads props.each once per reactive change across empty, separator and viewability", { skip: !path }, async () => {
+  const { createLists } = await import("./list.js");
+  const { api, invoke, values, dom, close } = await fixture();
+  const lists = createLists(invoke, values, api, dom, () => true, () => {});
+  const data = api.signal([{ id: "a" }, { id: "b" }, { id: "c" }]);
+  const reports = [];
+  let reads = 0, node, dispose;
+  api.root(stop => {
+    dispose = stop;
+    node = lists.render({
+      get each() { reads++; return data(); },
+      keyExtractor: item => item.id,
+      empty: () => "empty",
+      separator: () => "-",
+      onViewableItemsChange: info => reports.push(info),
+      children: item => () => item()?.id,
+    });
+  });
+  assert.equal(reads, 1);
+  const id = values.nodeIds.get(node);
+  lists.bind(id, [[0, 0], [1, 1], [2, 2]]);
+  lists.bind(id, [[0, 2], [1, 1], [2, 0]]);
+  assert.equal(reads, 1);
+  dom.event(id, "onViewableItemsChange", { first: 0, last: 1 });
+  dom.event(id, "onViewableItemsChange", { first: 1, last: 2 });
+  assert.equal(reads, 1);
+  assert.deepEqual(reports[1].viewableItems.map(t => t.key), ["b", "c"]);
+  data.set([{ id: "x" }, { id: "y" }]);
+  assert.equal(reads, 2);
+  lists.bind(id, [[0, 0], [1, 1]]);
+  dom.event(id, "onViewableItemsChange", { first: 0, last: 1 });
+  assert.equal(reads, 2);
+  assert.deepEqual(reports[2].viewableItems.map(t => t.key), ["x", "y"]);
+  data.set([]);
+  assert.equal(reads, 3);
+  dispose();
+  close();
+});
+
 test("resources cancel superseded loads, retain values, and ignore settlement after disposal", { skip: !path }, async () => {
   const { createResource } = await import("./resource.js");
   const { api, invoke, close } = await fixture();
@@ -906,6 +945,22 @@ test("Rust renderer getters retain their error boundary owner", { skip: !path },
   dispose(); close();
 });
 
+test("a Rust renderer of a pair gets the pair as two arguments", { skip: !path }, async () => {
+  const { api, values, components, close } = await fixture();
+  const Component = components.make({ name: "Fixture", id: 0, props: [], events: [], methods: [], hostProps: [] }, () => {});
+  const calls = [];
+  let node, dispose;
+  api.root(stop => {
+    dispose = stop;
+    node = Component({ cell: (...args) => { calls.push(args); return null; } });
+  });
+  const id = values.nodeIds.get(node);
+  components.render(id, "cell", "a", { src: "x" }, false);
+  components.render(id, "cell", "b", [{ src: "x" }, { link: { url: "u" } }], true);
+  assert.deepEqual(calls, [[{ src: "x" }], [{ src: "x" }, { link: { url: "u" } }]]);
+  dispose(); close();
+});
+
 test("cleanup returns its callback and permits an unowned registration", { skip: !path }, async () => {
   const { api, close } = await fixture();
   let calls = 0;
@@ -938,7 +993,7 @@ test("native touch payloads keep each point's pointer type, pressure and tilt", 
     const pointers = [["mouse", 0.5, 0, 0], ["pen", 0.25, 30, -15], ["touch", 0.5, 0, 0]];
     assert.deepEqual(f.touchEvents(), pointers.map(([pointerType, pressure, tiltX, tiltY]) => ({
       phase: "move", timestamp: 10, activated: undefined,
-      points: [{ identifier: 1, target: 2, path: [2, 1], pageX: 30, pageY: 40, locationX: 3, locationY: 4, changed: true, timestamp: 10, pointerType, pressure, tiltX, tiltY }],
+      points: [{ identifier: 1, target: 2, path: [2, 1], pageX: 30, pageY: 40, locationX: 3, locationY: 4, changed: true, timestamp: 10, pointerType, pressure, tiltX, tiltY, eraser: false, barrel: false, coalesced: [] }],
     })));
   } finally { f.close(); }
 });

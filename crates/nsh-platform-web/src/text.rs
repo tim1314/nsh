@@ -11,7 +11,7 @@
 //! UAX #14, enough for app text.
 
 use std::{
-    cell::{Cell, RefCell},
+    cell::RefCell,
     ops::Range,
     rc::Rc,
     sync::{Arc, OnceLock},
@@ -48,9 +48,6 @@ pub(crate) struct WebTextEngine {
     /// How much wider the DOM draws an emoji cluster in a font than canvas
     /// measures it.
     emoji: RefCell<FxHashMap<(Arc<str>, String), f32>>,
-    /// Whether a width since the caches were cleared has an emoji's excess:
-    /// those are stale once the pixel ratio changes.
-    emoji_measured: Cell<bool>,
     /// Ascent and descent of a font.
     metrics: RefCell<FxHashMap<Arc<str>, (f32, f32)>>,
     /// The x height of a font (attachments in the middle of a line).
@@ -62,11 +59,10 @@ pub(crate) struct WebTextEngine {
 
 impl WebTextEngine {
     /// Forgets the measurements: a font finished loading, so what was
-    /// measured with a fallback font is stale.
+    /// measured with a fallback font is stale, or the pixel ratio changed.
     pub(crate) fn clear_caches(&self) {
         self.widths.borrow_mut().clear();
         self.emoji.borrow_mut().clear();
-        self.emoji_measured.set(false);
         self.metrics.borrow_mut().clear();
         self.x_heights.borrow_mut().clear();
         // Their pieces' widths are stale too.
@@ -124,17 +120,10 @@ impl WebTextEngine {
         w
     }
 
-    /// Whether a width measured since the caches were cleared has an
-    /// emoji's excess ([`emoji_excess`]).
-    pub(crate) fn emoji_measured(&self) -> bool {
-        self.emoji_measured.get()
-    }
-
     /// How much wider the DOM draws emoji `cluster` than canvas measures
     /// it: measured in the DOM once per font, so a line being typed is
     /// still measured on canvas.
     fn cluster_excess(&self, font: &Arc<str>, cluster: &str) -> f32 {
-        self.emoji_measured.set(true);
         let key = (font.clone(), cluster.to_owned());
         if let Some(&e) = self.emoji.borrow().get(&key) {
             return e;
@@ -485,15 +474,16 @@ struct LineBox {
 /// font, else its one OS/2 weight. A single-value `FontFace` descriptor pins
 /// a variable font's `wght` axis, so every requested weight would draw at the
 /// default instance.
-fn weight_range(face: &ttf_parser::Face) -> (u16, u16) {
-    let weight = face.weight().to_number();
-    face.variation_axes()
-        .into_iter()
-        .find(|a| a.tag == ttf_parser::Tag::from_bytes(b"wght"))
+fn weight_range(font: &skrifa::FontRef<'_>) -> (u16, u16) {
+    use skrifa::MetadataProvider as _;
+    let weight = font_weight(font);
+    font.axes()
+        .iter()
+        .find(|a| a.tag() == skrifa::Tag::new(b"wght"))
         .map(|a| {
             let (lo, hi) = (
-                a.min_value.round().clamp(1.0, 1000.0),
-                a.max_value.round().clamp(1.0, 1000.0),
+                a.min_value().round().clamp(1.0, 1000.0),
+                a.max_value().round().clamp(1.0, 1000.0),
             );
             (lo as u16, hi as u16)
         })
@@ -1639,18 +1629,12 @@ impl TextEngine for WebTextEngine {
     }
 
     fn register_font(&self, data: &[u8]) -> Result<(), String> {
-        let face = ttf_parser::Face::parse(data, 0).map_err(|e| e.to_string())?;
-        let name = |id| {
-            face.names()
-                .into_iter()
-                .filter(|n| n.name_id == id && n.is_unicode())
-                .find_map(|n| n.to_string())
-        };
-        let family = name(ttf_parser::name_id::TYPOGRAPHIC_FAMILY)
-            .or_else(|| name(ttf_parser::name_id::FAMILY))
+        let font = parse_font(data)?;
+        let family = font_name(&font, skrifa::raw::types::NameId::TYPOGRAPHIC_FAMILY_NAME)
+            .or_else(|| font_name(&font, skrifa::raw::types::NameId::FAMILY_NAME))
             .ok_or("the font has no family name")?;
-        let (min, max) = weight_range(&face);
-        ffi::register_font(&family, data, min, max, face.is_italic());
+        let (min, max) = weight_range(&font);
+        ffi::register_font(&family, data, min, max, font_is_italic(&font));
         // Widths measured with a fallback font are stale now (and again
         // when the face finishes loading: `nsh_fonts_loaded`).
         self.clear_caches();
@@ -1666,4 +1650,43 @@ pub(crate) fn canvas_width(font: &nsh_core::canvas::CanvasFont, text: &str) -> f
         Some(numeric) => ffi::measure_numeric_text(&css, &numeric, text),
         None => ffi::measure_text(&css, text),
     }
+}
+
+/// `data`'s first font, if it has the tables every font does.
+fn parse_font(data: &[u8]) -> Result<skrifa::FontRef<'_>, String> {
+    use skrifa::raw::TableProvider as _;
+    let font = skrifa::FontRef::from_index(data, 0).map_err(|e| e.to_string())?;
+    font.head().map_err(|e| e.to_string())?;
+    Ok(font)
+}
+
+/// A font's first name `id` in a Unicode encoding (the Unicode platform, or
+/// Windows' symbol or BMP encoding), the ones a family name is read from.
+fn font_name(font: &skrifa::FontRef<'_>, id: skrifa::raw::types::NameId) -> Option<String> {
+    use skrifa::raw::TableProvider as _;
+    let name = font.name().ok()?;
+    name.name_record()
+        .iter()
+        .filter(|r| {
+            r.name_id() == id && matches!((r.platform_id(), r.encoding_id()), (0, _) | (3, 0 | 1))
+        })
+        .find_map(|r| r.string(name.string_data()).ok())
+        .map(|s| s.chars().collect())
+}
+
+/// A font's OS/2 weight class (400 without the table).
+fn font_weight(font: &skrifa::FontRef<'_>) -> u16 {
+    use skrifa::raw::TableProvider as _;
+    font.os2().map_or(400, |os2| os2.us_weight_class())
+}
+
+/// Whether a font is italic: OS/2 says so, or its `post` italic angle is
+/// not 0.
+fn font_is_italic(font: &skrifa::FontRef<'_>) -> bool {
+    use skrifa::raw::{TableProvider as _, tables::os2::SelectionFlags};
+    font.os2()
+        .is_ok_and(|os2| os2.fs_selection().contains(SelectionFlags::ITALIC))
+        || font
+            .post()
+            .is_ok_and(|post| post.italic_angle() != skrifa::raw::types::Fixed::ZERO)
 }

@@ -13,7 +13,6 @@ pub use byte_size::ByteSize;
 pub mod access;
 pub mod animation;
 pub mod audio;
-pub mod auth_session;
 pub mod canvas;
 pub mod clipboard;
 pub mod color;
@@ -29,6 +28,7 @@ pub mod file_dialog;
 pub mod file_type;
 pub mod filesystem;
 pub mod geometry;
+pub mod gpu;
 mod grid;
 pub mod host_channel;
 pub mod i18n;
@@ -62,7 +62,6 @@ pub mod scroll;
 pub mod selection;
 pub mod shader;
 pub mod shape;
-pub mod share;
 pub mod single_instance;
 pub mod storage;
 mod style;
@@ -89,8 +88,9 @@ macro_rules! __require_svg {
     () => {
         ::core::compile_error!(
             "this app uses SVG assets, but NSH was built without the `svg` feature: \
-             add \"svg\" to the features of the nsh-platform-* dependency (it is on \
-             by default; `default-features = false` turns it off)"
+             add \"svg\" to the features of the crate's `nsh-core` dependency (a \
+             `nsh-platform-*` dependency has it on by default; `default-features = \
+             false` turns it off)"
         );
     };
 }
@@ -136,7 +136,7 @@ pub use crate::{
         VideoProps, ViewKind, WebProps,
     },
     ops::{
-        AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot, Command,
+        AutoCapitalize, AutoFill, BackPhase, BackProgressEvent, CellSlot, CoalescedSample, Command,
         ContextMenuEvent, Dialog, DialogButton, DialogButtonStyle, DialogInput, EditAction,
         EventKind, EventMask, EventPayload, FileContents, FpsMode, Haptic, HapticImpact,
         HapticNotification, HeaderItem, HeaderItemContent, HeaderSlot, HeaderSystemItem,
