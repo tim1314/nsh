@@ -19,8 +19,7 @@ use super::{
     types::{Point, Selections},
 };
 
-/// The undo steps kept; older ones are dropped.
-const MAX_UNDO_STEPS: usize = 1000;
+const DEFAULT_UNDO_STEPS: usize = 1000;
 /// A step with this many edits takes no more: undoing it stays quick.
 const MAX_EDITS_PER_STEP: usize = 10_000;
 
@@ -95,6 +94,7 @@ pub(crate) struct Buffer {
     version: u64,
     undo: VecDeque<Step>,
     redo: Vec<Step>,
+    undo_limit: usize,
     /// Whether the next edit may merge into the last undo step.
     open: bool,
     last_span: Option<LineSpan>,
@@ -135,6 +135,7 @@ impl Buffer {
             version: self.version,
             undo: VecDeque::new(),
             redo: Vec::new(),
+            undo_limit: self.undo_limit,
             open: false,
             last_span: None,
             other_breaks: self.other_breaks,
@@ -149,6 +150,7 @@ impl Buffer {
             version: 0,
             undo: VecDeque::new(),
             redo: Vec::new(),
+            undo_limit: DEFAULT_UNDO_STEPS,
             open: false,
             last_span: None,
             other_breaks: 0,
@@ -628,7 +630,14 @@ impl Buffer {
             after: after.clone(),
             kind,
         });
-        if self.undo.len() > MAX_UNDO_STEPS {
+        while self.undo.len() > self.undo_limit {
+            self.undo.pop_front();
+        }
+    }
+
+    pub(crate) fn set_undo_limit(&mut self, limit: usize) {
+        self.undo_limit = limit.clamp(1, 100_000);
+        while self.undo.len() > self.undo_limit {
             self.undo.pop_front();
         }
     }
@@ -1188,7 +1197,7 @@ mod tests {
     #[test]
     fn history_is_capped() {
         let mut buffer = Buffer::new("");
-        for i in 0..MAX_UNDO_STEPS + 5 {
+        for i in 0..DEFAULT_UNDO_STEPS + 5 {
             buffer.edit(
                 vec![(i..i, "x".into())],
                 &caret(i),
@@ -1200,7 +1209,7 @@ mod tests {
         while buffer.undo().is_some() {
             steps += 1;
         }
-        assert_eq!(steps, MAX_UNDO_STEPS);
+        assert_eq!(steps, DEFAULT_UNDO_STEPS);
         assert_eq!(buffer.len(), 5);
     }
 

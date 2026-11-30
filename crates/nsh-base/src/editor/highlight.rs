@@ -1544,6 +1544,28 @@ mod tests {
         }
 
         #[test]
+        fn vue_component_tokens_and_typed_edits() {
+            let text = "<template>\n  <div>{{ message }}</div>\n</template>\n<script setup lang=\"ts\">\nconst count: number = 1\n</script>\n<style scoped>\n.title { color: red; }\n</style>";
+            let mut highlighter = highlighted("vue", text);
+            all_tokens(&highlighter, text);
+            assert_eq!(token_of(&highlighter, text, 1, "div"), Some(Token::Built));
+            assert_eq!(
+                token_of(&highlighter, text, 4, "const"),
+                Some(Token::Keyword)
+            );
+            assert_eq!(
+                token_of(&highlighter, text, 4, "number"),
+                Some(Token::Built)
+            );
+            assert_eq!(token_of(&highlighter, text, 4, "1"), Some(Token::Number));
+
+            let at = text.find("= 1").unwrap() + 2;
+            let text = edit(&mut highlighter, text, at..at + 1, "42");
+            check_fresh(&mut highlighter, "vue", &text);
+            assert_eq!(token_of(&highlighter, &text, 4, "42"), Some(Token::Number));
+        }
+
+        #[test]
         fn empty_and_plain_texts() {
             let highlighter = highlighted("rust", "");
             assert_eq!(highlighter.tokens(0), Some(&[][..]));

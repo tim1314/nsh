@@ -1896,9 +1896,9 @@ mod tests {
 
         let mut t = Test::plain("«a\n\nb»");
         t.run(Command::Indent);
-        assert_eq!(t.buffer.text(), "    a\n\n    b");
+        t.assert("«    a\n\n    b»");
         t.run(Command::Outdent);
-        assert_eq!(t.buffer.text(), "a\n\nb");
+        t.assert("«a\n\nb»");
 
         let mut t = Test::plain("\t  ˇa");
         t.run(Command::Outdent);

@@ -131,6 +131,24 @@ impl TerminalApi {
             .join("\n")
     }
 
+    /// The OSC 8 hyperlink URI at a cell. Lines are numbered from the
+    /// oldest scrollback line and columns are zero-based. Both cells of a
+    /// wide character carry its link; erased and out-of-range cells return
+    /// `None`. URIs are limited to 2048 bytes by NSH's emulator.
+    pub fn hyperlink_at(&self, line: usize, col: usize) -> Option<String> {
+        self.term
+            .emu
+            .borrow()
+            .hyperlink_at(line, col)
+            .map(|(uri, _)| uri.to_owned())
+    }
+
+    /// The OSC 8 `id` parameter of the hyperlink at a cell, if it has one.
+    /// Uses the same line and column coordinates as [`Self::hyperlink_at`].
+    pub fn hyperlink_id_at(&self, line: usize, col: usize) -> Option<String> {
+        self.term.emu.borrow().hyperlink_id_at(line, col)
+    }
+
     /// Takes the keyboard focus (showing the software keyboard).
     pub fn focus(&self) {
         self.term.sink.focus();
@@ -436,6 +454,20 @@ impl Term {
 /// How long a new size must hold before the terminal takes it.
 const RESIZE_SETTLE: Duration = Duration::from_millis(80);
 
+fn grid_size(
+    width: f32,
+    height: f32,
+    cell_width: Points,
+    line_height: Points,
+) -> Option<TerminalSize> {
+    if width <= 0.0 || height <= 0.0 || cell_width.0 <= 0.0 || line_height.0 <= 0.0 {
+        return None;
+    }
+    let cols = (width / cell_width.0).floor().clamp(1.0, u16::MAX as f32) as u16;
+    let rows = (height / line_height.0).floor().clamp(1.0, u16::MAX as f32) as u16;
+    Some(TerminalSize::new(cols, rows))
+}
+
 /// The CSS `font` shorthand `measure_text` takes.
 fn font_css(family: &str, size: Points) -> String {
     let families = nsh_core::css_font_families(family);
@@ -532,16 +564,14 @@ pub fn Terminal(props: TerminalProps, cx: Scope<TerminalEvent>) -> impl IntoElem
                     if layout_term.rows_frame.get_untracked() != *b {
                         layout_term.rows_frame.set(*b);
                     }
-                    let (cw, lh) = (
+                    if let Some(size) = grid_size(
+                        b.size.width.0,
+                        b.size.height.0,
                         cell_width.get_untracked(),
                         props.line_height.get_untracked(),
-                    );
-                    if cw.0 <= 0.0 || lh.0 <= 0.0 {
-                        return;
+                    ) {
+                        layout_term.resize(size);
                     }
-                    let cols = (b.size.width.0 / cw.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    let rows = (b.size.height.0 / lh.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-                    layout_term.resize(TerminalSize::new(cols, rows));
                 }),
         )
         .child(sink(term, props, cell_width, lh))
@@ -1006,6 +1036,17 @@ mod tests {
                 )
             })
             .collect()
+    }
+
+    #[test]
+    fn zero_sized_layout_does_not_initialize_or_resize_the_grid() {
+        assert_eq!(grid_size(800.0, 0.0, Points(8.0), Points(17.0)), None);
+        assert_eq!(grid_size(0.0, 221.0, Points(8.0), Points(17.0)), None);
+        assert_eq!(grid_size(800.0, 221.0, Points(0.0), Points(17.0)), None);
+        assert_eq!(
+            grid_size(800.0, 221.0, Points(8.0), Points(17.0)),
+            Some(TerminalSize::new(100, 13))
+        );
     }
 
     #[test]

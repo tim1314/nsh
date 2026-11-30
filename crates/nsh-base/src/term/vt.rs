@@ -3,9 +3,10 @@
 //! use: printing with wrap and wide characters, cursor moves, erasing,
 //! inserting and deleting, scroll regions, SGR colors (16, 256, 24-bit),
 //! the alternate screen, cursor visibility, bracketed paste, application
-//! cursor keys, titles, the bell and the device queries programs wait on.
+//! cursor keys, OSC 8 hyperlinks, titles, the bell and the device queries
+//! programs wait on.
 
-use std::collections::VecDeque;
+use std::{collections::VecDeque, sync::Arc};
 
 use unicode_width::UnicodeWidthChar;
 use vte::{Params, Parser, Perform};
@@ -15,11 +16,29 @@ use super::emulator::{
     TerminalModes, TerminalRun, TerminalSize, TerminalStyle,
 };
 
-/// One cell: a character, or the right half of a wide one (`'\0'`).
-#[derive(Debug, Clone, Copy, PartialEq)]
+/// The OSC payload buffer. It is fixed rather than growing with untrusted
+/// output; a payload that fills it is rejected instead of truncated into a
+/// different hyperlink.
+const OSC_BUFFER_BYTES: usize = 4096;
+/// Enough for ordinary web and file links while bounding each cell's
+/// retained metadata.
+const MAX_HYPERLINK_URI_BYTES: usize = 2048;
+const MAX_HYPERLINK_PARAMS_BYTES: usize = 256;
+const MAX_HYPERLINK_ID_BYTES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Hyperlink {
+    uri: String,
+    id: Option<String>,
+}
+
+/// One cell: a character, or the right half of a wide one (`'\0'`). Link
+/// metadata moves with the cell through edits, scrolling and resize.
+#[derive(Debug, Clone, PartialEq)]
 struct Cell {
     ch: char,
     style: TerminalStyle,
+    hyperlink: Option<Arc<Hyperlink>>,
 }
 
 impl Default for Cell {
@@ -27,6 +46,7 @@ impl Default for Cell {
         Self {
             ch: ' ',
             style: TerminalStyle::default(),
+            hyperlink: None,
         }
     }
 }
@@ -39,7 +59,14 @@ fn blank(cols: usize, style: TerminalStyle) -> Row {
         bg: style.bg,
         ..TerminalStyle::default()
     };
-    vec![Cell { ch: ' ', style }; cols]
+    vec![
+        Cell {
+            ch: ' ',
+            style,
+            hyperlink: None,
+        };
+        cols
+    ]
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -62,6 +89,8 @@ struct State {
     /// The last column was printed: the next character wraps first.
     wrap_pending: bool,
     style: TerminalStyle,
+    /// The link subsequent printed cells carry, until an empty OSC 8 URI.
+    hyperlink: Option<Arc<Hyperlink>>,
     saved: Saved,
     top: usize,
     bottom: usize,
@@ -73,7 +102,7 @@ struct State {
 
 /// NSH's own [`TerminalEmulator`] (see the module doc).
 pub struct VtEmulator {
-    parser: Parser,
+    parser: Parser<OSC_BUFFER_BYTES>,
     state: State,
 }
 
@@ -82,7 +111,7 @@ impl VtEmulator {
     pub fn new(size: TerminalSize, scrollback: usize) -> Self {
         let (cols, rows) = (size.cols.max(1) as usize, size.rows.max(1) as usize);
         Self {
-            parser: Parser::new(),
+            parser: Parser::new_with_size(),
             state: State {
                 cols,
                 rows,
@@ -94,6 +123,7 @@ impl VtEmulator {
                 y: 0,
                 wrap_pending: false,
                 style: TerminalStyle::default(),
+                hyperlink: None,
                 saved: Saved::default(),
                 top: 0,
                 bottom: rows - 1,
@@ -151,6 +181,22 @@ impl TerminalEmulator for VtEmulator {
 
     fn modes(&self) -> TerminalModes {
         self.state.modes
+    }
+
+    fn hyperlink_at(&self, line: usize, col: usize) -> Option<(&str, Option<&str>)> {
+        let hyperlink = self.hyperlink(line, col)?;
+        Some((&hyperlink.uri, hyperlink.id.as_deref()))
+    }
+}
+
+impl VtEmulator {
+    fn hyperlink(&self, line: usize, col: usize) -> Option<&Hyperlink> {
+        let s = &self.state;
+        let row = match line.checked_sub(s.scrollback.len()) {
+            None => s.scrollback.get(line),
+            Some(i) => s.screen.get(i),
+        }?;
+        row.get(col)?.hyperlink.as_deref()
     }
 }
 
@@ -257,10 +303,10 @@ impl State {
     }
 
     fn erase(&mut self, y: usize, from: usize, to: usize) {
-        let cell = blank(1, self.style)[0];
+        let cell = blank(1, self.style).remove(0);
         let row = &mut self.screen[y];
         for c in row.iter_mut().take(to.min(self.cols)).skip(from) {
-            *c = cell;
+            *c = cell.clone();
         }
     }
 
@@ -383,6 +429,73 @@ fn arg(params: &Params, i: usize, default: usize) -> usize {
     }
 }
 
+impl State {
+    /// OSC 8 ; params ; URI. `vte` splits at every semicolon, so the URI
+    /// pieces are joined again: semicolons are valid in a URI. A full raw
+    /// buffer or its maximum parameter count means `vte` may have discarded
+    /// input, in which case the whole command is ignored.
+    fn osc8(&mut self, params: &[&[u8]]) {
+        // The command and its separator are not included in `params`.
+        if params.len() < 2 || params.len() >= 15 {
+            return;
+        }
+        let raw_len =
+            params.iter().map(|p| p.len()).sum::<usize>() + params.len().saturating_sub(1) + 2;
+        if raw_len >= OSC_BUFFER_BYTES {
+            return;
+        }
+        let link_params = params[0];
+        if link_params.len() > MAX_HYPERLINK_PARAMS_BYTES {
+            return;
+        }
+        let uri_len: usize =
+            params[1..].iter().map(|p| p.len()).sum::<usize>() + params.len().saturating_sub(2);
+        if uri_len > MAX_HYPERLINK_URI_BYTES {
+            return;
+        }
+
+        if uri_len == 0 {
+            self.hyperlink = None;
+            return;
+        }
+        let mut uri = Vec::with_capacity(uri_len);
+        for (i, part) in params[1..].iter().enumerate() {
+            if i > 0 {
+                uri.push(b';');
+            }
+            uri.extend_from_slice(part);
+        }
+        let Ok(uri) = String::from_utf8(uri) else {
+            return;
+        };
+        if uri.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+            return;
+        }
+        let Ok(link_params) = std::str::from_utf8(link_params) else {
+            return;
+        };
+        if link_params.bytes().any(|b| b <= 0x1f || b == 0x7f) {
+            return;
+        }
+        let mut id = None;
+        for param in link_params.split(':') {
+            let Some((key, value)) = param.split_once('=') else {
+                continue;
+            };
+            if key == "id" && !value.is_empty() {
+                if value.len() > MAX_HYPERLINK_ID_BYTES || id.is_some() {
+                    return;
+                }
+                id = Some(value.to_owned());
+            }
+        }
+        let hyperlink = Hyperlink { uri, id };
+        if self.hyperlink.as_deref() != Some(&hyperlink) {
+            self.hyperlink = Some(Arc::new(hyperlink));
+        }
+    }
+}
+
 impl Perform for State {
     fn print(&mut self, ch: char) {
         let width = ch.width().unwrap_or(0);
@@ -404,10 +517,19 @@ impl Perform for State {
             }
         }
         let style = self.style;
+        let hyperlink = self.hyperlink.clone();
         let row = &mut self.screen[self.y];
-        row[self.x] = Cell { ch, style };
+        row[self.x] = Cell {
+            ch,
+            style,
+            hyperlink: hyperlink.clone(),
+        };
         if width == 2 && self.x + 1 < self.cols {
-            row[self.x + 1] = Cell { ch: '\0', style };
+            row[self.x + 1] = Cell {
+                ch: '\0',
+                style,
+                hyperlink,
+            };
         }
         if self.x + width >= self.cols {
             self.x = self.cols - 1;
@@ -438,10 +560,12 @@ impl Perform for State {
     }
 
     fn osc_dispatch(&mut self, params: &[&[u8]], _bell_terminated: bool) {
-        if let [b"0" | b"2", title, ..] = params {
-            self.events.push(TerminalEmulatorEvent::Title(
+        match params {
+            [b"8", rest @ ..] => self.osc8(rest),
+            [b"0" | b"2", title, ..] => self.events.push(TerminalEmulatorEvent::Title(
                 String::from_utf8_lossy(title).into_owned(),
-            ));
+            )),
+            _ => {}
         }
     }
 
@@ -499,21 +623,21 @@ impl Perform for State {
                 self.erase(y, x, x + n);
             }
             '@' => {
-                let cell = blank(1, self.style)[0];
+                let cell = blank(1, self.style).remove(0);
                 let (x, cols) = (self.x, self.cols);
                 let row = &mut self.screen[self.y];
                 for _ in 0..n.min(cols - x) {
                     row.pop();
-                    row.insert(x, cell);
+                    row.insert(x, cell.clone());
                 }
             }
             'P' => {
-                let cell = blank(1, self.style)[0];
+                let cell = blank(1, self.style).remove(0);
                 let (x, cols) = (self.x, self.cols);
                 let row = &mut self.screen[self.y];
                 for _ in 0..n.min(cols - x) {
                     row.remove(x);
-                    row.push(cell);
+                    row.push(cell.clone());
                 }
             }
             'L' | 'M' if (self.top..=self.bottom).contains(&self.y) => {
@@ -626,6 +750,11 @@ mod tests {
         (first..t.line_count()).map(|i| t.line(i).text()).collect()
     }
 
+    fn link(t: &VtEmulator, line: usize, col: usize) -> Option<(String, Option<String>)> {
+        t.hyperlink_at(line, col)
+            .map(|(uri, id)| (uri.to_owned(), id.map(str::to_owned)))
+    }
+
     #[test]
     fn prints_wraps_and_scrolls_into_scrollback() {
         let mut t = term(4, 2);
@@ -652,6 +781,37 @@ mod tests {
         let mut t = term(5, 2);
         t.feed(b"hello\r\nworld\x1b[1;3H\x1b[K\x1b[2;2H\x1b[1P");
         assert_eq!(screen(&t), ["he", "wrld"]);
+    }
+
+    #[test]
+    fn resizing_the_visible_screen_keeps_the_cursor_at_the_prompt() {
+        let mut t = term(80, 24);
+        t.feed(
+            b"PS E:\\project> python\r\nPython 3.11.9\r\nType \"help\" for more information.\r\n>>> ",
+        );
+        t.resize(TerminalSize::new(80, 13));
+        assert_eq!(screen(&t)[3], ">>>");
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 3 }));
+
+        t.resize(TerminalSize::new(80, 24));
+        assert_eq!(screen(&t)[3], ">>>");
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 3 }));
+    }
+
+    #[test]
+    fn python_startup_clears_lines_then_returns_the_cursor_to_its_prompt() {
+        let mut t = term(80, 24);
+        t.feed(
+            b"PS C:\\project> python\r\nPython 3.11.9 on win32\r\n[continued]\r\nType \"help\" for more information.\r\n>>>",
+        );
+        for _ in 0..19 {
+            t.feed(b"\x1b[K\r\n");
+        }
+        t.feed(b"\x1b[K\x1b[5;5H");
+        t.resize(TerminalSize::new(80, 13));
+
+        assert_eq!(screen(&t)[4], ">>>");
+        assert_eq!(t.cursor(), Some(TerminalCursor { col: 4, row: 4 }));
     }
 
     #[test]
@@ -688,6 +848,166 @@ mod tests {
                 TerminalEmulatorEvent::Reply(b"\x1b[1;3R".to_vec()),
                 TerminalEmulatorEvent::Bell,
             ]
+        );
+    }
+
+    #[test]
+    fn osc8_parses_both_terminators_fragments_semicolons_and_id() {
+        let mut t = term(8, 1);
+        // Every byte is a separate feed, including the UTF-8 URI and ST.
+        for byte in b"\x1b]8;id=docs-one:foo=bar;https://example.com/a;b\x1b\\abc\x1b]8;;\x07d" {
+            t.feed(std::slice::from_ref(byte));
+        }
+        let want = Some((
+            "https://example.com/a;b".to_owned(),
+            Some("docs-one".to_owned()),
+        ));
+        assert_eq!(link(&t, 0, 0), want);
+        assert_eq!(link(&t, 0, 2), want);
+        assert_eq!(link(&t, 0, 3), None, "the empty URI closed it");
+        assert_eq!(link(&t, 0, 4), None);
+        assert_eq!(t.state.hyperlink, None);
+    }
+
+    #[test]
+    fn closing_osc8_keeps_old_cells_and_a_new_uri_binds_only_following_cells() {
+        let mut t = term(5, 1);
+        t.feed(b"\x1b]8;id=old;https://old.example\x1b\\a");
+        t.feed(b"\x1b]8;id=new;https://new.example\x07b");
+        t.feed(b"\x1b]8;id=new;\x1b\\c");
+        assert_eq!(
+            link(&t, 0, 0),
+            Some(("https://old.example".into(), Some("old".into())))
+        );
+        assert_eq!(
+            link(&t, 0, 1),
+            Some(("https://new.example".into(), Some("new".into())))
+        );
+        assert_eq!(link(&t, 0, 2), None);
+        assert_eq!(t.state.hyperlink, None);
+    }
+
+    #[test]
+    fn hyperlinks_follow_text_into_scrollback_and_not_onto_new_lines() {
+        let mut t = term(4, 2);
+        t.feed(b"\x1b]8;;https://scroll.example\x07abcdef\x1b]8;;\x07gh\r\n");
+        assert_eq!(t.line_count(), 3);
+        let want = Some(("https://scroll.example".into(), None));
+        assert_eq!(link(&t, 0, 0), want, "the wrapped first line scrolled back");
+        assert_eq!(link(&t, 0, 3), want);
+        assert_eq!(link(&t, 1, 0), want, "the second linked line scrolled back");
+        assert_eq!(link(&t, 1, 1), want);
+        assert_eq!(
+            link(&t, 2, 0),
+            None,
+            "new text after the close is not linked"
+        );
+        assert_eq!(link(&t, 2, 1), None);
+    }
+
+    #[test]
+    fn erasing_deleting_and_inserting_cells_keep_their_own_links() {
+        let mut t = term(6, 1);
+        t.feed(b"\x1b]8;;https://edit.example\x07abcdef\x1b]8;;\x07");
+        t.feed(b"\x1b[1;3H\x1b[2P");
+        assert_eq!(t.line(0).text(), "abef");
+        let want = Some(("https://edit.example".into(), None));
+        assert_eq!(link(&t, 0, 1), want);
+        assert_eq!(link(&t, 0, 2), want, "e moved from column 4 to 2");
+        assert_eq!(link(&t, 0, 3), want, "f moved from column 5 to 3");
+        t.feed(b"\x1b[1;3H\x1b[2X");
+        assert_eq!(link(&t, 0, 1), want);
+        assert_eq!(link(&t, 0, 2), None, "erased cells lose their links");
+        assert_eq!(link(&t, 0, 3), None);
+
+        let mut t = term(6, 1);
+        t.feed(b"\x1b]8;;https://edit.example\x07abcdef\x1b]8;;\x07");
+        t.feed(b"\x1b[1;3H\x1b[2@");
+        assert_eq!(t.line(0).text(), "ab  cd");
+        assert_eq!(link(&t, 0, 2), None, "inserted blanks are not linked");
+        assert_eq!(link(&t, 0, 3), None);
+        assert_eq!(link(&t, 0, 4), want, "c moved to column 4");
+        assert_eq!(link(&t, 0, 5), want, "d moved to column 5");
+        t.feed(b"\x1b[2J");
+        assert_eq!(link(&t, 0, 4), None, "erasing the display drops metadata");
+    }
+
+    #[test]
+    fn resize_truncates_and_moves_link_metadata_with_rows() {
+        let mut t = term(4, 2);
+        t.feed(b"\x1b]8;id=resize;https://resize.example\x07ab\r\ncd");
+        t.resize(TerminalSize::new(2, 1));
+        let want = Some((
+            "https://resize.example".to_owned(),
+            Some("resize".to_owned()),
+        ));
+        assert_eq!(t.line_count(), 2);
+        assert_eq!(link(&t, 0, 0), want, "the removed row kept its link");
+        assert_eq!(link(&t, 0, 1), want);
+        assert_eq!(link(&t, 1, 0), want, "the cursor row kept its link");
+        assert_eq!(link(&t, 1, 1), want);
+        t.resize(TerminalSize::new(4, 3));
+        assert_eq!(link(&t, 1, 2), None, "new columns have no link");
+        assert_eq!(link(&t, 2, 0), None, "new rows have no link");
+        t.feed(b"\x1b[3J");
+        assert_eq!(t.line_count(), 3);
+        assert_eq!(link(&t, 0, 0), want, "the screen moved into line zero");
+    }
+
+    #[test]
+    fn split_utf8_text_and_uri_bind_both_cells_of_a_wide_character() {
+        let mut t = term(4, 1);
+        for byte in "\x1b]8;;https://example.com/路径\x07中é\x1b]8;;\x07".as_bytes() {
+            t.feed(std::slice::from_ref(byte));
+        }
+        assert_eq!(t.line(0).text(), "中é");
+        let want = Some(("https://example.com/路径".to_owned(), None));
+        assert_eq!(link(&t, 0, 0), want, "the wide character's first cell");
+        assert_eq!(link(&t, 0, 1), want, "its continuation cell");
+        assert_eq!(link(&t, 0, 2), want, "the following one-column character");
+        assert_eq!(link(&t, 0, 3), None);
+    }
+
+    #[test]
+    fn malformed_and_overlong_osc8_input_is_bounded_and_ignored() {
+        let mut t = term(8, 2);
+        let mut input = b"\x1b]8;;".to_vec();
+        input.extend(std::iter::repeat_n(b'x', MAX_HYPERLINK_URI_BYTES));
+        input.extend_from_slice(b"\x07a\x1b]8;;\x07");
+        t.feed(&input);
+        assert_eq!(
+            link(&t, 0, 0).map(|(uri, _)| uri.len()),
+            Some(MAX_HYPERLINK_URI_BYTES),
+            "a URI at the limit is accepted"
+        );
+
+        let mut input = b"\x1b]8;;".to_vec();
+        input.extend(std::iter::repeat_n(b'x', MAX_HYPERLINK_URI_BYTES + 1));
+        input.extend_from_slice(b"\x07b");
+        t.feed(&input);
+        assert_eq!(link(&t, 0, 1), None, "a URI over the limit is rejected");
+
+        let mut input = b"\x1b]8;id=".to_vec();
+        input.extend(std::iter::repeat_n(b'i', MAX_HYPERLINK_ID_BYTES + 1));
+        input.extend_from_slice(b";https://id.example\x07c");
+        t.feed(&input);
+        assert_eq!(link(&t, 0, 2), None, "an overlong id is rejected");
+
+        t.feed(b"\x1b]8;;https://bad/\xff\x07d");
+        assert_eq!(link(&t, 0, 3), None, "invalid UTF-8 is rejected");
+        let mut input = b"\x1b]8;;".to_vec();
+        input.extend(std::iter::repeat_n(b'x', OSC_BUFFER_BYTES * 4));
+        input.extend_from_slice(b"\x07e\x1b]8;;https://after.example\x07f");
+        t.feed(&input);
+        assert_eq!(link(&t, 0, 4), None, "parser overflow cannot create a link");
+        assert_eq!(
+            link(&t, 0, 5),
+            Some(("https://after.example".into(), None)),
+            "the parser remains synchronized after the oversized command"
+        );
+        assert_eq!(
+            t.state.hyperlink.as_ref().map(|h| h.uri.as_str()),
+            Some("https://after.example")
         );
     }
 

@@ -259,7 +259,7 @@ mod syntect_syntaxes {
             "obj-c++" => "mm",
             "docker" => "Dockerfile",
             "make" => "Makefile",
-            "vue" | "svelte" => "html",
+            "svelte" => "html",
             "plist" | "xsl" | "atom" | "xjb" | "wsf" => "xml",
             "mkd" | "mkdown" => "md",
             "ipython" => "py",
@@ -404,4 +404,16 @@ pub(crate) fn warn_no_highlight() {
             "code is shown unhighlighted: nsh-base was built without the feature `highlight`"
         )
     });
+}
+
+#[cfg(all(test, feature = "highlight", not(target_arch = "wasm32")))]
+mod tests {
+    use super::find_syntax;
+
+    #[test]
+    fn vue_resolves_its_component_grammar_instead_of_html() {
+        let syntax = find_syntax("vue").expect("the embedded syntax set has Vue");
+        assert_ne!(syntax.name, "HTML");
+        assert!(syntax.file_extensions.iter().any(|ext| ext == "vue"));
+    }
 }

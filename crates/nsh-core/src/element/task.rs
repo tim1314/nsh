@@ -236,6 +236,8 @@ pub(crate) enum Action {
     Frame(AnswerSlot<Instant>),
     /// Sets the app's appearance.
     Appearance(crate::platform::Appearance),
+    /// Sets the app's text scale.
+    FontScale(f32),
     /// Sets the app's design tokens.
     Tokens(super::Tokens),
     /// Sets the app's translations ([`crate::i18n`]).

@@ -627,6 +627,15 @@ impl EditorApi {
         }
     }
 
+    /// Sets the undo steps retained by this editor, dropping older steps.
+    pub fn set_undo_limit(&self, limit: u32) {
+        self.ed
+            .st
+            .borrow_mut()
+            .buffer
+            .set_undo_limit(limit as usize);
+    }
+
     /// Whether there is an edit to take back.
     pub fn can_undo(&self) -> bool {
         self.ed.can_undo()

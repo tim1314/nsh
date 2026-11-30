@@ -165,6 +165,18 @@ pub trait TerminalEmulator {
     fn modes(&self) -> TerminalModes {
         TerminalModes::default()
     }
+    /// The OSC 8 hyperlink at a cell, as `(uri, id)`. Lines are numbered
+    /// from the oldest scrollback line and columns are zero-based. Both
+    /// cells of a wide character carry its link; an erased or out-of-range
+    /// cell has none. Emulators without hyperlink support return `None`.
+    fn hyperlink_at(&self, _line: usize, _col: usize) -> Option<(&str, Option<&str>)> {
+        None
+    }
+    /// The OSC 8 `id` parameter at a cell, if its hyperlink has one.
+    fn hyperlink_id_at(&self, line: usize, col: usize) -> Option<String> {
+        self.hyperlink_at(line, col)
+            .and_then(|(_, id)| id.map(str::to_owned))
+    }
 }
 
 type MakeFn = dyn Fn(TerminalSize, usize) -> Box<dyn TerminalEmulator>;

@@ -3920,8 +3920,10 @@ pub trait Styled: Sized {
     }
 
     /// The font weight.
-    fn font_weight(mut self, weight: FontWeight) -> Self {
-        self.style().number(StyleKey::FontWeight, weight.0 as f32);
+    fn font_weight(mut self, weight: impl IntoReactive<FontWeight>) -> Self {
+        self.style().bind_value(weight, |s, weight: FontWeight| {
+            s.number(StyleKey::FontWeight, weight.0 as f32);
+        });
         self
     }
 
