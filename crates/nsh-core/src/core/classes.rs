@@ -522,11 +522,13 @@ impl<M: TextEngine> Core<M> {
     /// the focus decides again ([`Self::focus_shows`]). A hint the focus
     /// shows is decided only as the focus moves
     /// ([`Self::keyboard_moves_focus`]): a key typed after a press shows
-    /// the focus, never the hint of the view it is on.
+    /// the focus, never the hint of the view it is on. Components read it
+    /// ([`crate::element::input_modality`]).
     pub fn set_input_modality(&mut self, modality: InputModality) {
         self.restoring_modal_focus = false;
         self.modal_focus_given = None;
         self.modality = Some(modality);
+        self.components.runtime.set_input_modality(modality);
         if modality == InputModality::Keyboard && self.focus.is_some() && !self.focus_visible {
             self.focus_visible = true;
             self.focus_visible_moved = true;
@@ -563,14 +565,18 @@ impl<M: TextEngine> Core<M> {
     /// for the pointer resting on a view, never for Full Keyboard Access
     /// or a hardware keyboard's focus. Elsewhere it does, as WinUI's
     /// `ToolTipService` shows a tooltip for the keyboard's focus and the
-    /// WAI-ARIA tooltip pattern for a focus on its trigger. Even there a
-    /// focus before any input (an `autoFocus` at launch) shows none: the
-    /// user moved nothing.
+    /// WAI-ARIA tooltip pattern for a focus on its trigger. A terminal
+    /// does on every OS: it is keyboard first and has no AppKit tooltip,
+    /// its OS only names the machine it runs on. Even there a focus before
+    /// any input (an `autoFocus` at launch) shows none: the user moved
+    /// nothing.
     fn focus_shows_hints(&self) -> bool {
-        !matches!(
-            self.components.environment.os,
-            crate::platform::Os::MacOs | crate::platform::Os::Ios
-        )
+        let environment = &self.components.environment;
+        environment.idiom == crate::platform::Idiom::Terminal
+            || !matches!(
+                environment.os,
+                crate::platform::Os::MacOs | crate::platform::Os::Ios
+            )
     }
 
     fn keyboard_moves_focus(&self) -> bool {
@@ -1363,6 +1369,20 @@ impl<M: TextEngine> Core<M> {
             .collect();
         for host in hosts {
             self.update_user_class(host);
+        }
+        let given: Vec<_> = self
+            .components
+            .instances
+            .iter()
+            .filter_map(|(&host, inst)| {
+                let class = inst.given.as_ref()?.class.as_ref()?;
+                (!class.trim().is_empty()).then_some((host, class.clone()))
+            })
+            .collect();
+        for (host, class) in given {
+            if changed == u16::MAX || self.app_class_list(&class).deps() & changed != 0 {
+                self.components.mark(host);
+            }
         }
         // The app's classes on the views' elements (`app_class`).
         let nodes: Vec<_> = self

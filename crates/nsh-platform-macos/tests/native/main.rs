@@ -13,6 +13,8 @@
 //! NSH_MOUNT_BENCH_ONLY=1 cargo test --release -p nsh-platform-macos --test native -- --ignored
 //! ```
 #[cfg(target_os = "macos")]
+mod backdrop_text;
+#[cfg(target_os = "macos")]
 mod blur_focus;
 #[cfg(target_os = "macos")]
 mod canvas_bounds;
@@ -133,6 +135,8 @@ mod web_load_wait;
 #[cfg(target_os = "macos")]
 mod window_alert;
 #[cfg(target_os = "macos")]
+mod window_blur;
+#[cfg(target_os = "macos")]
 mod window_dialog;
 #[cfg(target_os = "macos")]
 mod window_frames;
@@ -170,6 +174,8 @@ fn main() {
                 implicit_quit::run();
             } else if std::env::var_os("NSH_TITLE_BAR_CHECK_ONLY").is_some() {
                 title_bar::run();
+            } else if std::env::var_os("NSH_BACKDROP_TEXT_CHECK_ONLY").is_some() {
+                backdrop_text::run();
             } else if std::env::var_os("NSH_MODAL_FADE_CHECK_ONLY").is_some() {
                 modal_fade::run();
             } else if std::env::var_os("NSH_MODAL_FOCUS_CHECK_ONLY").is_some() {
@@ -294,6 +300,8 @@ fn main() {
                 mask_corners::run();
             } else if std::env::var_os("NSH_HOVER_CURSOR_CHECK_ONLY").is_some() {
                 hover_cursor::run();
+            } else if std::env::var_os("NSH_WINDOW_BLUR_CHECK_ONLY").is_some() {
+                window_blur::run();
             } else if std::env::var_os("NSH_WINDOW_HOVER_CHECK_ONLY").is_some() {
                 window_hover::run();
             } else if std::env::var_os("NSH_NESTED_BOUNCE_CHECK_ONLY").is_some() {
@@ -336,6 +344,7 @@ fn main() {
                 web_file_input::run();
                 tray_owner::run();
                 tray_access::run();
+                window_blur::run();
                 window_frames::run();
                 window_layout::run();
                 window_mode_layout::run();
@@ -377,6 +386,7 @@ fn main() {
                 selection_keys::run();
                 nested_bounce::run();
                 nested_run_loop::run();
+                backdrop_text::run();
                 // Last: they leave the app an accessory, never activated.
                 press_momentum::run();
                 momentum_bounce::run();

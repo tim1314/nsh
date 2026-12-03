@@ -54,6 +54,9 @@ go elsewhere under these rules rather than into them.
 
 ## Conventions
 
+- **Native app directories.** `nsh_core::data_dir()` gives the app's `process.dataDir` and `${dataDir}` path.
+  `nsh_core::cache_dir()` names the app's directory for files it can regenerate. Both are
+  crate-root helpers available to Rust components and native module functions on the engine thread.
 - **Open state**: `open` + `onOpenChange({ open, reason })`, `defaultOpen` when uncontrolled (`Dialog::open`,
   `Dialog::on_open_change`, `Popover::default_open`). The reason is the variant that closed it (`DialogChangeReason`).
   Never `visible` / `onRequestClose`. *open/close* is an overlay's state, *show/hide* a transient request, *expand /
@@ -447,6 +450,7 @@ and `Input`'s React Native names follow the rules as well.
 | `onRequestClose` | `onCancel()` (the attempt) + `onOpenChange({ open: false, reason })` (it closed) | `Dialog::on_cancel`, `Dialog::on_open_change`, `DialogChangeReason` | `reason`: `"backdropPress" \| "cancel" \| "swipe"`; `"swipe"` (an iOS / phone browser sheet pulled down) has no precedent |
 | `dismissible` | `closeOnEscape`, `closeOnBackdropPress`, `closeOnSwipe` (default `true` each) | `Dialog::close_on_escape`, `Dialog::close_on_backdrop_press` | `closeOnSwipe` by analogy. Default flips: today nothing closes natively |
 | `onShow` | `onOpen` | `DialogTrigger::on_open` | After the entrance transition |
+| (new) | `autoFocus` (default `true`; Rust `.auto_focus(..)`), also on `Sheet` | none in `gpui-base` (its dialog always focuses on open); `Input`'s `autoFocus`; React Aria's `FocusScope` `autoFocus`; Base UI's `initialFocus={false}` | NSH's word for "takes the focus as it appears", on the dialog: its first control does. `false` opens it with no control focused (Tab moves in, closing still gives the focus back), for a confirmation content the user does not control can open. A switch, not Base UI's target (a ref or function): picking another control is already `autoFocus` on it or `focus()`. Ignored on phones, which move no focus on opening |
 | `onDismiss` | `onClose` | `Dialog::on_close`, `Sheet::on_close` | Also when the app removed it |
 | `animationType` | `animation` | none (`NavStack::transition` not followed) | Same prop as NavPage's; values stay. `transition` is a style key (style transitions), and `gpui-base`'s `Transition` is timing, not a preset |
 | `transparent` | (dropped) | `Dialog::backdrop` / `Dialog::popup` own no look (*AGENTS* "Base controls are no-style") | Nothing NSH draws has a background; the app styles the popup and the backdrop |
