@@ -22,9 +22,9 @@ use crate::{
     element::{
         Action, AnswerSlot, AnyInstance, AnyValue, Attrs, Child, ClipboardRead, ComponentError,
         ComponentSpec, ElKind, ElNode, Environment, Executor, FileAnswer, ImageSize, IntoElement,
-        JsEvent, JsResult, JsText, ListConfig, Listener, ModuleCx, ParentElement, PlaceFn, Position, Posts,
-        Reactive, Registry, Root, RustCall, RustOp, SharedString, StyleRefinement, Task, Tokens,
-        caught,
+        JsEvent, JsResult, JsText, ListConfig, Listener, ModuleCx, ParentElement, PlaceFn,
+        Position, Posts, Reactive, Registry, Root, RustCall, RustOp, SharedString, StyleRefinement,
+        Task, Tokens, caught,
         responder::ResponderEl,
         services::FetchFailure,
         view,
@@ -54,6 +54,10 @@ thread_local! {
     /// What asks the platform for the part that registers a component
     /// made by name ([`set_part_requester`]).
     static PART_REQUESTER: std::cell::Cell<Option<fn(&str)>> = const { std::cell::Cell::new(None) };
+    /// The names of the components made by name that no set registers,
+    /// warned of once each.
+    static UNREGISTERED: std::cell::RefCell<std::collections::BTreeSet<String>> =
+        const { std::cell::RefCell::new(std::collections::BTreeSet::new()) };
 }
 
 /// Sets what asks the platform for the code of a component made by name
@@ -1128,6 +1132,9 @@ pub(super) struct Components {
     /// The language of the app's text last sent to an iOS or Android
     /// platform ([`Command::TextLocale`]).
     text_locale: Option<crate::platform::Locale>,
+    /// The resolved language the app's text is shaped in
+    /// ([`crate::i18n::text_locale`]).
+    pub(super) shaping_locale: crate::platform::Locale,
     /// The app listened to quit requests at the last commit: the platform
     /// was told its quit requests go to the app
     /// ([`crate::desktop::DesktopCommand::SetQuitOnRequest`]).
@@ -1288,6 +1295,7 @@ impl Default for Components {
             url_requests: Vec::new(),
             locale_request: None,
             text_locale: None,
+            shaping_locale: Environment::default().locale,
             asks_quit: false,
             main_thread: Vec::new(),
             next_url_open: 0,
@@ -1532,7 +1540,17 @@ impl<M: TextEngine> Core<M> {
                 let name = crate::element::component::export_name(c.name);
                 match PART_REQUESTER.with(|r| r.get()) {
                     Some(request) => request(name),
-                    None => log::debug!("`{name}` waits for the part that registers it"),
+                    // No part to ask for (a TSX app's runtime links only
+                    // the components the app imports): it shows nothing
+                    // until a part loaded later registers it, if one does.
+                    // Said once per name.
+                    None => {
+                        if UNREGISTERED.with(|u| u.borrow_mut().insert(name.to_owned())) {
+                            log::warn!(
+                                "no UI set the app links registers `{name}`, which Rust code makes by name: it shows nothing until one does"
+                            );
+                        }
+                    }
                 }
             }
         }
@@ -1588,6 +1606,7 @@ impl<M: TextEngine> Core<M> {
             != before
         {
             self.localize_platform();
+            self.update_shaping_locale();
         }
     }
 
@@ -1619,6 +1638,21 @@ impl<M: TextEngine> Core<M> {
             != crate::i18n::text_locale(before, env.locale, env.locale_settings.languages)
         {
             self.localize_platform();
+            self.update_shaping_locale();
+        }
+    }
+
+    /// Updates the resolved shaping locale and relayouts existing text and
+    /// inputs when the language the app displays in changes.
+    fn update_shaping_locale(&mut self) {
+        let _entered = self.components.runtime.enter();
+        let translations = crate::element::global::<crate::i18n::Translations>().get_untracked();
+        let env = self.components.environment;
+        let locale =
+            crate::i18n::text_locale(&translations, env.locale, env.locale_settings.languages);
+        if self.components.shaping_locale != locale {
+            self.components.shaping_locale = locale;
+            self.relayout_text();
         }
     }
 
@@ -1870,6 +1904,7 @@ impl<M: TextEngine> Core<M> {
         if language_changed {
             self.dirty_overlay_listeners();
             self.localize_platform();
+            self.update_shaping_locale();
         }
         // A main window that keeps its placement saves it as it changes.
         if let Some(state) = environment.window_state {
@@ -4529,7 +4564,11 @@ impl<M: TextEngine> Core<M> {
                     old[j] = None;
                 }
                 if inst.js_children.contains(&id) {
-                    out.push(Expanded::js(id, Part::JsChild));
+                    let mut e = Expanded::js(id, Part::JsChild);
+                    // An `Each` row returning its JS child unwrapped keeps the
+                    // row's key so a later update finds it (`NewChild::Kept`).
+                    e.key = el.key;
+                    out.push(e);
                 }
             }
             // Expanded above.
@@ -6416,7 +6455,10 @@ impl<M: TextEngine> Core<M> {
             return false;
         }
         // Hints follow the pointer on their anchors, whoever else listens.
-        if matches!(kind, EventKind::MouseEnter | EventKind::MouseLeave) {
+        if matches!(
+            kind,
+            EventKind::MouseEnter | EventKind::MouseLeave | EventKind::MouseMove
+        ) {
             let at = match payload {
                 EventPayload::Mouse(mouse) => Some(mouse.page_position),
                 _ => None,
@@ -8060,7 +8102,7 @@ impl<M: TextEngine> Core<M> {
                     return false;
                 }
                 if binding == super::overlay::ESCAPE_BINDING {
-                    self.overlay_escape();
+                    self.overlay_cancel();
                     return true;
                 }
                 let found = self.components.executor.keys.borrow().handler(binding);
@@ -8544,10 +8586,7 @@ impl<M: TextEngine> Core<M> {
         let _ = self.apply_op(Op::Listen {
             id: crate::ROOT_ID,
             event: EventKind::KeyCommand,
-            enabled: rust
-                || self.components.js_keys
-                || self.overlay_state.cancel
-                || self.overlay_state.hint_escape,
+            enabled: rust || self.components.js_keys || self.overlay_state.cancel,
         });
     }
 

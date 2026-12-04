@@ -2458,3 +2458,104 @@ fn a_deferred_run_is_as_tall_as_its_rows() {
         "deferred {deferred}pt, shown {shown}pt"
     );
 }
+
+/// Images alone in aligned blocks: a centered `<p>`, a right-aligned one,
+/// and a README's `<div align="center">` around Markdown.
+#[component]
+fn AlignedImages() -> impl IntoElement {
+    view().w(px(300.0)).child(text_view().markdown(concat!(
+        "<p align=\"center\"><img src=\"https://example.com/a.png\" alt=\"Middle\" width=\"40\" height=\"10\"></p>\n\n",
+        "<p align=\"right\"><img src=\"https://example.com/b.png\" alt=\"End\" width=\"40\" height=\"10\"></p>\n\n",
+        "<div align=\"center\">\n\n# Title\n\n<img src=\"https://example.com/c.png\" alt=\"Logo\" width=\"40\" height=\"10\">\n\n</div>\n\n",
+        "<p><img src=\"https://example.com/d.png\" alt=\"Start\" width=\"40\" height=\"10\"></p>\n",
+    )))
+}
+
+#[test]
+fn images_line_up_as_their_block_aligns() {
+    let mut app = Headless::start(EngineConfig::new(nsh_testing::windowed_root::<
+        AlignedImages,
+    >()))
+    .unwrap();
+    app.wait_for("label:Start").unwrap();
+    let x = |selector: &str| {
+        let id = app.screen().id(selector).unwrap();
+        let nodes = app.screen().layout_nodes();
+        nodes.iter().find(|n| n.id == id).unwrap().bounds
+    };
+    let start = x("label:Start");
+    let middle = x("label:Middle");
+    let end = x("label:End");
+    let logo = x("label:Logo");
+    assert_eq!(start.origin.x, px(0.0), "{start:?}");
+    let center = |b: Bounds<Points>| b.origin.x + b.size.width / 2.0;
+    assert!((center(middle) - px(150.0)).abs() < px(1.0), "{middle:?}");
+    assert!((center(logo) - px(150.0)).abs() < px(1.0), "{logo:?}");
+    assert!(
+        (end.origin.x + end.size.width - px(300.0)).abs() < px(1.0),
+        "{end:?}"
+    );
+}
+
+#[component]
+fn TextViewDragging() -> impl IntoElement {
+    let log = signal(String::new());
+    view()
+        .flex_1()
+        .items_start()
+        .child(
+            text_view()
+                .selectable(true)
+                .markdown("Hello dragging world")
+                .on_selection_change(move |e: &nsh_base::TextViewSelectionEvent| {
+                    log.update(|s| {
+                        if !s.is_empty() {
+                            s.push(';');
+                        }
+                        s.push_str(&format!("{}:{}", e.text, e.dragging));
+                    });
+                }),
+        )
+        .child(text(move || format!("Log {}", log.get())))
+}
+
+#[test]
+fn text_view_selection_change_forwards_dragging_state() {
+    let mut config = EngineConfig::new(nsh_testing::windowed_root::<TextViewDragging>());
+    config.environment.os = Os::MacOs;
+    config.environment.idiom = Idiom::Desktop;
+    let mut app = Headless::start(config).unwrap();
+    app.wait_for("Hello dragging world").unwrap();
+    app.drag(
+        "Hello dragging world",
+        point(px(50.0), px(0.0)),
+        DragOptions::default(),
+    )
+    .unwrap();
+    let line = app
+        .screen()
+        .texts()
+        .into_iter()
+        .find(|t| t.starts_with("Log "))
+        .expect("log text")
+        .trim_start_matches("Log ")
+        .to_string();
+    let events: Vec<(&str, bool)> = line
+        .split(';')
+        .filter(|s| !s.is_empty())
+        .map(|item| {
+            let (t, d) = item.rsplit_once(':').unwrap();
+            (t, d == "true")
+        })
+        .collect();
+    assert!(
+        events.iter().any(|(t, d)| !t.is_empty() && *d),
+        "expected TextView dragging=true mid-drag, got {events:?}"
+    );
+    let &(final_text, final_dragging) = events.last().expect("final event");
+    assert!(!final_text.is_empty(), "got {events:?}");
+    assert!(
+        !final_dragging,
+        "expected dragging=false after release, got {events:?}"
+    );
+}

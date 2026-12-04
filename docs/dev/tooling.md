@@ -387,10 +387,16 @@ views that report it:
   submenu's as `"Share > Mail"`) until it is chosen from (the root hears `Menu` with the action's id, then
   `Menu { closed }`) or closed;
 - `drag_and_hold` / `drop_held` (`headless/pointer.rs`, `app.dragAndHold` / `app.drop`): a drag whose `Finger` stays
-  in `Headless.finger` until `drop()` lifts it (a new drag lifts it first), so a test reads the screen mid-drag.
+  in `Headless.finger` until `drop()` lifts it (a new drag lifts it first), so a test reads the screen mid-drag. It
+  lifts at rest, as the iOS agent's does: the app's time since the drag left it down (`Finger::held_at`, a `wait`)
+  passes for it, it rests out what that lacks of the velocity window still down (so a long press due meanwhile comes
+  first), and the lift is a velocity sample of its own, as a platform's up event: its touch's `timestamp` comes that
+  much after the last move, and the gesture ends with no speed.
 - `touch` (`headless/touches.rs`, `app.touch`): W3C WebDriver Actions' touch pointers. Fingers live in
   `Headless.touches` across steps; each tick sends one `TouchEvent` per phase (start, move, end, cancel) listing every
-  finger down, to the JS responder only (no native press, pan or scroll arbitration). Native agents reject it for now.
+  finger down, to the JS responder only (no native press, pan or scroll arbitration). The touches' time counts a
+  display frame (or the longest `pause`) per tick and the app's time between steps (`Headless.touch_at`, a `wait`).
+  Native agents reject it for now.
   On a real target `TestStep::DragAndHold` / `Drop` reach `Native::drag_and_hold` / `drop_at`
   (Linux with default timing, and iOS). `DragOptions.hold` is total milliseconds before movement, 100 by default;
   optional `TestStep::hold_ms` keeps old messages unchanged when omitted. Rust callers pass
@@ -515,6 +521,11 @@ Headless runs play the platform's part NSH's protocol defines, and refuse what o
 - URLs the app opens (`Command::OpenUrl`) are recorded (`Screen::opened_urls`), never opened, and answered with
   `onOpenUrl` `{ opened: true }`, as a device with an app for every scheme would (`app.openedUrls()`), but
   `{ opened: false }` for those matching the globs of `Headless::fail_open_urls` (`app.failOpenUrls`);
+- `Headless::work_counts` (`app.workCounts()`) asks the engine for its core's `WorkCounts` once the messages sent
+  before are handled (`EngineControl::work_counts`): ops applied, commits and their mount items (`Core::commit`),
+  layouts computed rather than taken from a cache (`LayoutTree::computed`) and texts the text engine measured
+  (`MeasureCache::measures`, which no clearing resets). They are always counted, an add each, so a test reads them
+  without turning anything on; a driver on a real platform does not have them (`headless_only`);
 - the platform has no eyedropper (`Environment::screen_color` false) until a Rust test calls
   `Headless::on_screen_color(color)`: then `Command::PickScreenColor` is answered with `onScreenColor`, that color (or
   none, a cancel);
@@ -872,7 +883,7 @@ app; the screen keeps its device's size. Android (`nsh-platform-android`, featur
 `nsh-cli/src/test_android.rs`): the CLI installs the host on the device `--device` or `ANDROID_SERIAL` names, else the
 first one `adb devices` lists (`android::device`), and starts it per
 `open` with the dev server's port forwarded (`adb reverse`) and a data directory of its own in the host's cache
-(`dataDir`, emptied as it starts). As `nsh run --target android` does for a TSX app, it passes the variables of its
+(`dataDir`, emptied as it starts and kept when Android restores the activity after killing its process). As `nsh run --target android` does for a TSX app, it passes the variables of its
 environment that the app's `capabilities.process.env` declares as `nsh.env.<name>` string extras
 (`run::android_app_env`; values quoted for the device's shell, which `adb shell` hands the command line), and
 `DevActivity` sets them in its process's environment before the engine starts, so `process.env` reads them as on the
@@ -974,7 +985,10 @@ The attribute (`nsh-macros` `native_module.rs`) checks the specifier at compile 
 `nsh` or `nsh/...`) and makes a hidden entry of a fixed name, `__nsh_native_module() -> Registry`
 (`Registry::ui_set(specifier)`, then the function), which the generated code below calls, and a public, documented
 `pub fn registry() -> Registry` making the same set, for the crate's tests and other Rust code
-(`rust_exports_native::registry()` next to `nsh_base::registry()`; the hidden entry calls it). A second one in the crate
+(`rust_exports_native::registry()` next to `nsh_base::registry()`; the hidden entry calls it). For a function it splits
+into parts, one per component ([web.md](web.md)), it also makes a hidden entry that lists those parts, whose set the
+describe program compares with `registry()`'s, and the web runtime of a TSX app gates the parts themselves
+rather than calling `set_<crate>()`. A second one in the crate
 fails as that name defined twice; one outside the crate's root fails at the attribute (a glob of `crate::*` in a
 block finds the entry or a stand-in whose bound reports where it goes: `#[diagnostic::on_unimplemented]`). The
 generated code links each listed crate under a name of its own (`app_<package>`, `-` as `_`: `app_gallery_native`)
@@ -1336,6 +1350,10 @@ How users get it (`website/docs/installation.md`):
   nightly one compares `nsh-release.json`'s commit with its own (neither is an API call, so no rate limit). The
   archive is checked against its `.sha256` and swapped by `nsh_updater::install::Installation::directory`, the
   machinery packaged apps update with (on Windows, entry by entry, descending into `bin` past the running exe).
+  Release and component downloads share their timeouts with the TypeScript compiler download
+  (`self_update::download_config`). DNS and connection setup each have 30 s. Response headers
+  and individual reads each have 60 s. The total limit is 30 minutes per GET, with a separate
+  budget for each manual redirect in the release client.
 - `install.sh --source` clones the latest `main` into `~/.nsh/source`, builds the release CLI with
   Cargo's existing configuration and links to that executable. Re-running fetches `main`; dirty checkouts
   are preserved and rejected. The checkout stays available for on-demand native runtime builds.
@@ -1363,9 +1381,23 @@ the Linux runs of Core, Compat, Examples, TUI, Rust application's `check` and GP
 they time out waiting for what they press. The `examples` jobs run the TSX examples' tests beside the lints and unit
 tests, in a job of their own, because they spend minutes building what they run; the two examples with Rust crates
 stay in `check`, where those steps already built their hosts. So do the jobs that drive a browser (Rust application's `web`, Website). Pull requests from forks and the scheduled runs
-on `main` run every check on GitHub's runners. The release (its builds, `Plan`, `Release` and `Nightly`), the crates'
-publication, the Homebrew formula's update and the website's deployment run only on GitHub's runners: the jobs that
-hold write tokens or decide and build what users download run on fresh machines.
+on `main` run every check on GitHub's runners.
+
+The release's x86_64 Linux and Windows builds (`release.yml` `dist`) and the crates' publication (`release-crate.yml`)
+run on the self-hosted runners first, so a release does not wait behind the organization's other jobs for GitHub's.
+Only the `public` runners serve this public repository, and they are x86_64 Linux and Windows machines: the macOS
+and ARM builds stay on GitHub's runners. GitHub's runners take over in two ways:
+
+- `Plan` (and `release-crate.yml` `pick`, `.github/actions/runners`) picks GitHub's runners when a run asks for them
+  (the dispatch input *github-runners*, or the repository variable `RELEASE_RUNNERS=github`), or when the secret
+  `RUNNERS_TOKEN` (a token with the organization permission "Self-hosted runners: Read") shows no online runner of
+  that system. Without that secret the self-hosted runners are taken to be there.
+- A build that fails on a self-hosted runner is built again on GitHub's (`dist-github`, which builds only the
+  archives still missing; `publish-github`, which skips the crates already on crates.io). A Linux build checks that
+  the runner is Ubuntu 24.04 first, since the archives need its glibc and GTK.
+
+`Release` and `Nightly` collect the archives once every platform built, either way, and check none is missing. They,
+`Plan`, the Homebrew formula's update and the website's deployment run on GitHub's runners.
 
 The checks (Core, Linux, Windows, TUI, Rust application, Examples, Compat) run on pull requests, and on `main` every
 three hours (skipped when `main` has not moved since the last scheduled run, `changed.yml`) and on manual runs, never on every push: a push to `main` is a pull request that already passed

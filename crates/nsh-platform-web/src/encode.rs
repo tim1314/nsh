@@ -567,6 +567,9 @@ pub(crate) fn view_css(s: &ViewStyle) -> (String, Option<String>) {
         if p.has(TransitionProps::CLIP_PATH) {
             props.push("clip-path");
         }
+        if p.has(TransitionProps::FILTER) {
+            props.push("filter");
+        }
         let easing = match t.spring {
             // It times itself: its progress over the time it settles in.
             Some(spring) => sampled_easing(|x| {
@@ -908,6 +911,11 @@ fn props_json(p: &ViewProps) -> String {
     // A wrapped line's later part: a copy joins it to the part before.
     if p.continues_text {
         s.push_str(",\"continuesText\":true");
+    }
+    // A shown overlay's place in the Tab order: after this view
+    // (`overlayTab`).
+    if let Some(after) = p.tab_after {
+        let _ = write!(s, ",\"tabAfter\":{after}");
     }
     // A list in its parent's viewport: its cells are read in screen order.
     match p.screen_order {
@@ -2065,6 +2073,28 @@ mod tests {
             .set("clipPath", nsh_core::StyleValue::Str("none"))
             .unwrap();
         assert!(!view_css(&style.view).0.contains("clip-path:inset"));
+    }
+
+    #[test]
+    fn a_shown_overlays_place_in_the_tab_order_reaches_the_player() {
+        let mut props = ViewProps::default();
+        assert!(!props_json(&props).contains("tabAfter"));
+        props.tab_after = Some(6);
+        assert!(props_json(&props).contains(r#","tabAfter":6"#));
+    }
+
+    #[test]
+    fn a_filter_blur_transitions_by_name() {
+        let mut style = nsh_core::Style::default();
+        style
+            .set("filter", nsh_core::StyleValue::Str("blur(12px)"))
+            .unwrap();
+        style
+            .set("transitionProperty", nsh_core::StyleValue::Str("filter"))
+            .unwrap();
+        let (css, _) = view_css(&style.view);
+        assert!(css.contains("filter:blur(12px);"), "{css}");
+        assert!(css.contains("transition-property:filter;"), "{css}");
     }
 
     fn commands(id: u32, command: DesktopCommand) -> String {

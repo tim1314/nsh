@@ -319,6 +319,9 @@ pub struct TextViewSelectionEvent {
     /// The same box in the root view the view is in, as of the event (an
     /// `Overlay`'s `anchor`).
     pub page_bounds: Option<Bounds<Points>>,
+    /// True while a pointer or selection-handle drag is still extending the
+    /// selection; flips to `false` once the drag ends.
+    pub dragging: bool,
 }
 
 /// An action of the code blocks of a [`TextView`] (`codeBlockActions`).
@@ -492,6 +495,7 @@ pub fn TextView(props: TextViewProps, cx: Scope<TextViewEvent>) -> impl IntoElem
                 start: e.start,
                 bounds: e.bounds,
                 page_bounds: e.page_bounds,
+                dragging: e.dragging,
             }));
         })
         .map(|mut el| {
@@ -877,17 +881,31 @@ impl Cx {
 
     fn block_content(&self, block: &Block, key: &str, tail: bool, before: Before) -> AnyElement {
         match block {
-            Block::Paragraph { content } => match only_images(content) {
+            Block::Paragraph { content, align } => match only_images(content) {
                 // Images with no text around them are blocks: as wide as
                 // they ask, at most the text's width.
-                Some(images) => self
-                    .part(self.image_column(&images, key), Part::Paragraph)
-                    .into_element(),
+                Some(images) => {
+                    let column = self.image_column(&images, key);
+                    let column = match align {
+                        ColumnAlign::Center => column.items_center(),
+                        ColumnAlign::Right => column.items_end(),
+                        ColumnAlign::Left | ColumnAlign::None => column,
+                    };
+                    self.part(column, Part::Paragraph).into_element()
+                }
                 None => self
-                    .part(self.paragraph(content, key, tail), Part::Paragraph)
+                    .part(
+                        aligned(self.paragraph(content, key, tail), *align),
+                        Part::Paragraph,
+                    )
                     .into_element(),
             },
-            Block::Heading { level, content, .. } => {
+            Block::Heading {
+                level,
+                content,
+                align,
+                ..
+            } => {
                 let part = match level {
                     1 => Part::Heading1,
                     2 => Part::Heading2,
@@ -906,7 +924,9 @@ impl Cx {
                 }
                 let h = Heading::of(*level);
                 let el = self
-                    .with_line(h.size * h.line, || self.paragraph(content, key, tail))
+                    .with_line(h.size * h.line, || {
+                        aligned(self.paragraph(content, key, tail), *align)
+                    })
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_size(px(h.size))
                     .line_height(px(h.size * h.line))
@@ -1121,7 +1141,7 @@ impl Cx {
                 let index = self.task.get();
                 let scope = self.scope;
                 let mut label = String::new();
-                if let Some(Block::Paragraph { content }) = item.children.first() {
+                if let Some(Block::Paragraph { content, .. }) = item.children.first() {
                     super::document::inline_text(content, &mut label);
                 }
                 let press = move || {
@@ -1322,7 +1342,7 @@ impl Cx {
             let end = (from + RUN).min(count - 1);
             let mut copy = String::new();
             let plain = items[from..end].iter().enumerate().all(|(i, item)| {
-                let [Block::Paragraph { content }] = &item.children[..] else {
+                let [Block::Paragraph { content, .. }] = &item.children[..] else {
                     return false;
                 };
                 if item.checked.is_some() || !copyable_inlines(content) {
@@ -1403,7 +1423,7 @@ impl Cx {
                     .zip(copy.split('\n'))
                     .enumerate()
                     .map(|(i, (item, line))| {
-                        let [Block::Paragraph { content }] = &item.children[..] else {
+                        let [Block::Paragraph { content, .. }] = &item.children[..] else {
                             unreachable!()
                         };
                         let mut plain = String::new();
@@ -2664,6 +2684,16 @@ enum ImageFlow {
     Block,
     /// In text whose lines are this tall.
     Inline(f32),
+}
+
+/// Text `t` aligned by `align` (a paragraph's, a heading's).
+fn aligned(t: Text, align: ColumnAlign) -> Text {
+    match align {
+        ColumnAlign::Center => t.text_center(),
+        ColumnAlign::Right => t.text_right(),
+        ColumnAlign::Left => t.text_left(),
+        ColumnAlign::None => t,
+    }
 }
 
 /// The images of content that is only images (each in a link or not), with
