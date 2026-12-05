@@ -205,7 +205,7 @@ public class NshView extends FrameLayout {
         TextLayouts.cacheDir = context.getCacheDir();
         // Rust code's permission requests ask through the activity in front.
         Permissions.track(context);
-        mounter = new Mounter(this, new Images(this::readAsset));
+        mounter = new Mounter(this, new Images(this::readAsset, getContext().getContentResolver()));
         root = mounter.root;
         addView(root, new LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT));
         touches = new TouchTracker(mounter, this);
@@ -744,6 +744,7 @@ public class NshView extends FrameLayout {
         // A send already in JNI finished before the handle was taken.
         // Joining the engine needs no Java lock.
         if (taken != 0) Native.destroy(taken);
+        mounter.closeModals();
         mounter.destroyComponents();
         mounter.cancelAnimations();
         endShaders();
