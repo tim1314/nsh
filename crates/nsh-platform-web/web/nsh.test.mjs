@@ -2825,6 +2825,47 @@ test("a press on a text field is its input's, after the focus it gives", (t) => 
   });
 });
 
+/** A player whose only scroll view snaps at 0, 300, 600 and 900, with
+ * `snapTo` recording where it goes instead of scrolling. */
+function snapScrollPlayer(scrollTop) {
+  const { player } = fakePlayer();
+  const el = {
+    _kind: "scroll",
+    _snapPoints: [0, 300, 600, 900],
+    scrollTop,
+    scrollHeight: 1200,
+    clientHeight: 300,
+  };
+  const targets = [];
+  player.scrollChain = () => [el];
+  player.snapTo = (_el, target) => {
+    targets.push(target);
+    return true;
+  };
+  player.call = () => {};
+  return { player, targets };
+}
+
+test("End takes a snapping scroll view to its last snap point", () => {
+  const { player, targets } = snapScrollPlayer(300);
+  assert.equal(player.scrollKey({ key: "End", shiftKey: false }, {}), true);
+  assert.deepEqual(targets, [900]);
+});
+
+test("Home takes a snapping scroll view to its first snap point", () => {
+  const { player, targets } = snapScrollPlayer(600);
+  assert.equal(player.scrollKey({ key: "Home", shiftKey: false }, {}), true);
+  assert.deepEqual(targets, [0]);
+});
+
+test("Page Down and the down arrow still take a snapping scroll view one point on", () => {
+  for (const key of ["PageDown", "ArrowDown"]) {
+    const { player, targets } = snapScrollPlayer(300);
+    assert.equal(player.scrollKey({ key, shiftKey: false }, {}), true);
+    assert.deepEqual(targets, [600], key);
+  }
+});
+
 test("the page does not scroll under a dialog or an alert over the window", () => {
   const cases = [
     [true, true, true],
@@ -3494,6 +3535,35 @@ test("a dialog dismissed while it slides in reports it shown at once, then dismi
     timers();
     assert.deepEqual(names(), ["onShow", "onDismiss"]);
   });
+});
+
+test("a resized scroll view places its snap points for the new viewport", () => {
+  const savedDocument = globalThis.document;
+  globalThis.document = { createElement: (tag) => Object.assign(fakeElement(tag), { remove() {} }) };
+  try {
+    const { player } = fakePlayer();
+    const classes = new Set();
+    const el = {
+      _kind: "scroll",
+      _horizontal: true,
+      _content: [3000, 200],
+      _frame: [0, 0, 400, 200],
+      _behavior: { snapInterval: 300, snapAlignment: "center", snapOffsets: [], paging: false },
+      classList: {
+        add: (...names) => names.forEach((name) => classes.add(name)),
+        remove: (...names) => names.forEach((name) => classes.delete(name)),
+        toggle: (name, on) => (on ? classes.add(name) : classes.delete(name)),
+      },
+      append() {},
+    };
+    Object.assign(player, { view: () => el, placeFrame() {}, readingChanged() {}, seenByKeys: () => null });
+    player.snapMarkers(el);
+    player.op_f([0, 2, 0, 0, 800, 200]);
+    assert.deepEqual(el._snapPoints, [0, 50, 350, 650, 950, 1250, 1550, 1850, 2150, 2200]);
+  } finally {
+    if (savedDocument === undefined) delete globalThis.document;
+    else globalThis.document = savedDocument;
+  }
 });
 
 test("a zoomable scroll view with centerContent centers smaller content; one that only refreshes does not", () => {
