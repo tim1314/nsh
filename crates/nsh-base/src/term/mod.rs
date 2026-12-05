@@ -487,20 +487,6 @@ impl Term {
 /// How long a new size must hold before the terminal takes it.
 const RESIZE_SETTLE: Duration = Duration::from_millis(80);
 
-fn grid_size(
-    width: f32,
-    height: f32,
-    cell_width: Points,
-    line_height: Points,
-) -> Option<TerminalSize> {
-    if width <= 0.0 || height <= 0.0 || cell_width.0 <= 0.0 || line_height.0 <= 0.0 {
-        return None;
-    }
-    let cols = (width / cell_width.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-    let rows = (height / line_height.0).floor().clamp(1.0, u16::MAX as f32) as u16;
-    Some(TerminalSize::new(cols, rows))
-}
-
 /// The CSS `font` shorthand `measure_text` takes.
 fn font_css(family: &str, size: Points) -> String {
     let families = nsh_core::css_font_families(family);
@@ -1102,17 +1088,6 @@ mod tests {
                 )
             })
             .collect()
-    }
-
-    #[test]
-    fn zero_sized_layout_does_not_initialize_or_resize_the_grid() {
-        assert_eq!(grid_size(800.0, 0.0, Points(8.0), Points(17.0)), None);
-        assert_eq!(grid_size(0.0, 221.0, Points(8.0), Points(17.0)), None);
-        assert_eq!(grid_size(800.0, 221.0, Points(0.0), Points(17.0)), None);
-        assert_eq!(
-            grid_size(800.0, 221.0, Points(8.0), Points(17.0)),
-            Some(TerminalSize::new(100, 13))
-        );
     }
 
     #[test]
